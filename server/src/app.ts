@@ -8,7 +8,7 @@ import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import path from "node:path";
 import { z } from "zod";
-import { and, desc, eq, gte, isNull, notLike } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, notLike } from "drizzle-orm";
 import { authMiddleware, authRoutes } from "./auth";
 import { getEnvConfig } from "./config";
 import { getDb, withTransaction } from "./db/client";
@@ -470,6 +470,11 @@ export function createApp() {
     // project), and project memories. None of these have an FK to
     // projects, so without this they would linger as orphans.
     await withTransaction(async (db) => {
+      // todos has no FK to conversations (restore safety), so clear the
+      // project's todo rows explicitly or they linger as orphans.
+      const convIds = (await db.select({ id: schema.conversations.id })
+        .from(schema.conversations).where(eq(schema.conversations.projectId, id))).map((r) => r.id);
+      if (convIds.length) await db.delete(schema.todos).where(inArray(schema.todos.conversationId, convIds));
       await db.delete(schema.conversations).where(eq(schema.conversations.projectId, id));
       await db.delete(schema.kbChunks).where(eq(schema.kbChunks.projectId, id));
       await db.delete(schema.kbDocuments).where(eq(schema.kbDocuments.projectId, id));
@@ -519,6 +524,8 @@ export function createApp() {
     return json(c, row);
   });
   app.delete("/api/conversations/:id", async (c) => {
+    // todos has no FK (restore safety); remove its row with the conversation.
+    await getDb().delete(schema.todos).where(eq(schema.todos.conversationId, idParam(c)));
     await getDb().delete(schema.conversations).where(eq(schema.conversations.id, idParam(c)));
     return c.json({ ok: true });
   });

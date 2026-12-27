@@ -321,15 +321,18 @@ const MSG_COLUMNS = `id, conversation_id AS "conversationId", parent_id AS "pare
   created_at AS "createdAt", author_agent_id AS "authorAgentId"`;
 
 /**
- * Messages on the branch ending at `leafId`, root first. Walks the parent
- * chain with a recursive CTE instead of loading the whole conversation
- * (which grows without bound across branches); capped at
- * MAX_BRANCH_MESSAGES and cycle-safe via the seen-path check.
+ * The same columns as MSG_COLUMNS but referenced by their aliased (camelCase)
+ * names — for selecting out of the branch CTE, whose output columns carry the
+ * aliases, not the raw table column names.
  */
-export async function loadBranch(conversationId: string, leafId: string | null): Promise<MsgRow[]> {
-  if (!leafId) return [];
-  const rows = (await runRaw(
-    `WITH RECURSIVE branch AS (
+export const MSG_ALIASED_COLUMNS = `id, "conversationId", "parentId",
+  "branchRootId", role, content, parts, reasoning, hidden,
+  "toolCalls", model, provider, usage,
+  "createdAt", "authorAgentId"`;
+
+/** SQL for loadBranch (exported for regression tests). */
+export function loadBranchSql(): string {
+  return `WITH RECURSIVE branch AS (
        SELECT ${MSG_COLUMNS}, 0 AS depth, ARRAY[id] AS seen
        FROM messages WHERE id = $1 AND conversation_id = $2
        UNION ALL
@@ -343,9 +346,18 @@ export async function loadBranch(conversationId: string, leafId: string | null):
          AND NOT (m.id = ANY(b.seen))
          AND b.depth < ${MAX_BRANCH_MESSAGES - 1}
      )
-     SELECT ${MSG_COLUMNS} FROM branch ORDER BY depth DESC LIMIT ${MAX_BRANCH_MESSAGES}`,
-    [leafId, conversationId],
-  )) as MsgRow[];
+     SELECT ${MSG_ALIASED_COLUMNS} FROM branch ORDER BY depth DESC LIMIT ${MAX_BRANCH_MESSAGES}`;
+}
+
+/**
+ * Messages on the branch ending at `leafId`, root first. Walks the parent
+ * chain with a recursive CTE instead of loading the whole conversation
+ * (which grows without bound across branches); capped at
+ * MAX_BRANCH_MESSAGES and cycle-safe via the seen-path check.
+ */
+export async function loadBranch(conversationId: string, leafId: string | null): Promise<MsgRow[]> {
+  if (!leafId) return [];
+  const rows = (await runRaw(loadBranchSql(), [leafId, conversationId])) as MsgRow[];
   return rows;
 }
 type StoredToolCall = { id?: string; name?: string; arguments?: string; status?: string; thought_signature?: string };

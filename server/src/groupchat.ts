@@ -1,6 +1,6 @@
 import { and, asc, eq, inArray, like } from "drizzle-orm";
 import { getDb } from "./db/client";
-import { agents, conversations, groupChatMessages, groupChats } from "./db/schema";
+import { agents, conversations, groupChatMessages, groupChats, todos } from "./db/schema";
 import { runAgentTurn, type AgentEvent } from "./agent";
 import { createAdapter } from "./llm";
 import { loadSettings, resolveModel, providerApiType } from "./llm/config";
@@ -156,6 +156,10 @@ export async function postGroupMessage(
  */
 export async function deleteGroupChat(chatId: string): Promise<void> {
   const db = getDb();
+  // todos has no FK (restore safety); clear backing conversations' rows too.
+  const backingIds = (await db.select({ id: conversations.id }).from(conversations)
+    .where(like(conversations.title, `${groupBackingTitlePrefix(chatId)}%`))).map((r) => r.id);
+  if (backingIds.length) await db.delete(todos).where(inArray(todos.conversationId, backingIds));
   await db.delete(conversations).where(like(conversations.title, `${groupBackingTitlePrefix(chatId)}%`));
   await db.delete(groupChats).where(eq(groupChats.id, chatId));
 }
