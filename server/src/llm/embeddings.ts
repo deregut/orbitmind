@@ -27,11 +27,12 @@ export async function embedTexts(
   provider: ModelProviderConfig | null,
   apiKey: string,
   texts: string[],
+  signal?: AbortSignal,
 ): Promise<EmbeddingResult[]> {
   if (texts.length > BATCH) {
     const out: EmbeddingResult[] = [];
     for (let i = 0; i < texts.length; i += BATCH) {
-      out.push(...(await embedTexts(provider, apiKey, texts.slice(i, i + BATCH))));
+      out.push(...(await embedTexts(provider, apiKey, texts.slice(i, i + BATCH), signal)));
     }
     return out;
   }
@@ -55,6 +56,8 @@ export async function embedTexts(
         method: "POST",
         headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({ content: { parts: [{ text }] } }),
+        signal,
+        timeoutMs: 60_000,
       });
       if (!res.ok) throw new Error(`Gemini embed ${res.status}: ${await res.text()}`);
       const json = (await res.json()) as { embedding?: { values?: number[] } };
@@ -70,6 +73,8 @@ export async function embedTexts(
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({ model, input: texts }),
+    signal,
+    timeoutMs: 60_000,
   });
   if (!res.ok) throw new Error(`Embedding ${res.status}: ${await res.text()}`);
   const json = (await res.json()) as { data: Array<{ embedding: number[]; index?: number }>; model?: string };

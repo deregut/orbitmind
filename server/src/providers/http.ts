@@ -100,6 +100,7 @@ export async function callCustom(
   vars: Record<string, unknown>,
   keyRef?: string,
   explicitKey?: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   if (!cfg?.url) throw new Error(`${name}: custom provider needs a URL`);
   // The `{{key}}` template variable is resolved here, bound to cfg.url's
@@ -119,7 +120,7 @@ export async function callCustom(
     JSON.parse(body); // fail early with a clear error on a broken template
     if (!Object.keys(headers).some((h) => h.toLowerCase() === "content-type")) headers["content-type"] = "application/json";
   }
-  const json = await providerFetch(name, url, { method, headers, body });
+  const json = await providerFetch(name, url, { method, headers, body, signal });
   return getPath(json, cfg.resultPath);
 }
 

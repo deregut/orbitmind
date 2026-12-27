@@ -201,7 +201,9 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
       body,
       headers,
       redirect: "manual",
-      signal: opts.signal ?? AbortSignal.timeout(opts.timeoutMs ?? 20_000),
+      signal: opts.signal
+        ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? 20_000)])
+        : AbortSignal.timeout(opts.timeoutMs ?? 20_000),
     });
 
     if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
@@ -319,7 +321,12 @@ export async function fetchWithRedirectPolicy(
   let method = (init.method ?? "GET").toUpperCase();
   let body = init.body as string | undefined;
   let headers = new Headers(init.headers);
-  const signal = init.signal ?? (timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined);
+  // A caller signal (run stop) and the timeout both apply: previously the
+  // timeout was silently dropped whenever a signal was present, so a
+  // stalled endpoint could hang until the caller gave up.
+  const signal = init.signal && timeoutMs
+    ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+    : init.signal ?? (timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined);
 
   for (let hop = 0; ; hop++) {
     const res = await fetchImpl(url.href, { ...init, method, body, headers, redirect: "manual", signal });

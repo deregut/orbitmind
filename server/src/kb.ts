@@ -177,6 +177,8 @@ export function effectiveKbConfig(
 export interface SearchKnowledgeOptions {
   /** The current project's kbConfig, when searching inside a project. */
   projectKbConfig?: Partial<KBConfig> | null;
+  /** Run stop signal: aborts the query embedding wait. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -205,7 +207,8 @@ export async function searchKnowledge(
     projectId ? [projectId] : [],
   )) as unknown[];
   if (!any.length) return [];
-  const q = await embed([query], "query", settings).catch((e) => {
+  const q = await embed([query], "query", settings, opts.signal).catch((e) => {
+    if ((e as Error).name === "AbortError" || opts.signal?.aborted) throw e;
     console.warn("[kb] query embedding failed, keyword search only:", (e as Error).message);
     return { vectors: [] as number[][] };
   });

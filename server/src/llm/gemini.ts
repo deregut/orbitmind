@@ -1,4 +1,4 @@
-import { type LLMAdapter, type AdapterContext, type ChatMessage, type LLMRunOptions, sseData, providerError } from "./adapters";
+import { type LLMAdapter, type AdapterContext, type ChatMessage, type LLMRunOptions, sseData, providerError, llmRequestSignal } from "./adapters";
 import { fetchWithRedirectPolicy } from "../ssrf";
 
 interface GeminiPart {
@@ -70,6 +70,8 @@ export function geminiAdapter(cfg: AdapterContext): LLMAdapter {
     async chat(opts, emit) {
       const base = (cfg.baseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/$/, "");
       const url = `${base}/models/${encodeURIComponent(opts.model)}:streamGenerateContent?alt=sse`;
+      const req = llmRequestSignal("Gemini", opts.signal);
+      try {
       const res = await fetchWithRedirectPolicy(url, {
         method: "POST",
         headers: { "content-type": "application/json", "x-goog-api-key": cfg.apiKey },
@@ -81,15 +83,16 @@ export function geminiAdapter(cfg: AdapterContext): LLMAdapter {
             : undefined,
           generationConfig: geminiGenerationConfig(opts),
         }),
-        signal: opts.signal,
+        signal: req.signal,
       });
+      req.headersReceived();
       if (!res.ok) throw await providerError("Gemini", res);
       if (!res.body) throw new Error("No response body");
 
       let finishReason = "stop";
       let usage = { inputTokens: 0, outputTokens: 0 };
       let callIndex = 0;
-      for await (const payload of sseData(res.body)) {
+      for await (const payload of sseData(res.body, { signal: opts.signal, provider: "Gemini" })) {
         let json: GeminiChunk;
         try { json = JSON.parse(payload); } catch { continue; }
         const cand = json.candidates?.[0];
@@ -116,6 +119,11 @@ export function geminiAdapter(cfg: AdapterContext): LLMAdapter {
       }
       emit({ type: "usage", usage });
       emit({ type: "done", finishReason });
+      } catch (e) {
+        throw req.translate(e);
+      } finally {
+        req.dispose();
+      }
     },
   };
 }

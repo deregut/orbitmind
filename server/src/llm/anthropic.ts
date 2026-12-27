@@ -1,4 +1,4 @@
-import { type LLMAdapter, type AdapterContext, type ChatMessage, type LLMRunOptions, sseData, providerError } from "./adapters";
+import { type LLMAdapter, type AdapterContext, type ChatMessage, type LLMRunOptions, sseData, providerError, llmRequestSignal } from "./adapters";
 import { fetchWithRedirectPolicy } from "../ssrf";
 
 interface ClaudeEvent {
@@ -70,6 +70,8 @@ export function anthropicAdapter(cfg: AdapterContext): LLMAdapter {
     id: "anthropic",
     async chat(opts, emit) {
       const base = (cfg.baseUrl || "https://api.anthropic.com").replace(/\/$/, "").replace(/\/v1$/, "");
+      const req = llmRequestSignal("Anthropic", opts.signal);
+      try {
       const res = await fetchWithRedirectPolicy(`${base}/v1/messages`, {
         method: "POST",
         headers: {
@@ -87,15 +89,16 @@ export function anthropicAdapter(cfg: AdapterContext): LLMAdapter {
           ...samplingParams(opts),
           stream: true,
         }),
-        signal: opts.signal,
+        signal: req.signal,
       });
+      req.headersReceived();
       if (!res.ok) throw await providerError("Anthropic", res);
       if (!res.body) throw new Error("No response body");
 
       let inputTokens = 0;
       let outputTokens = 0;
       let stopReason = "stop";
-      for await (const payload of sseData(res.body)) {
+      for await (const payload of sseData(res.body, { signal: opts.signal, provider: "Anthropic" })) {
         let ev: ClaudeEvent;
         try { ev = JSON.parse(payload); } catch { continue; }
         switch (ev.type) {
@@ -131,6 +134,11 @@ export function anthropicAdapter(cfg: AdapterContext): LLMAdapter {
       }
       emit({ type: "usage", usage: { inputTokens, outputTokens } });
       emit({ type: "done", finishReason: stopReason });
+      } catch (e) {
+        throw req.translate(e);
+      } finally {
+        req.dispose();
+      }
     },
   };
 }
