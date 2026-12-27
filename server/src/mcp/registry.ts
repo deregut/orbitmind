@@ -62,11 +62,33 @@ const cacheKey = (row: Row) => JSON.stringify([row.id, row.url, row.transport, r
 
 export function clearMCPToolCache(): void {
   toolCache.clear();
+  rowsCache = null;
+  rowsGeneration++;
+}
+
+/**
+ * Enabled connection rows, cached for the same window as the tool lists:
+ * re-reading them cost a database round trip on every chat turn even when
+ * every tool list was already cached. MCP connection writes in this
+ * process clear the cache (clearMCPToolCache call sites in app.ts);
+ * another instance may serve the previous rows for up to TOOL_CACHE_MS.
+ * clientForId stays uncached, so an actual tool call always uses the
+ * stored row.
+ */
+let rowsCache: { at: number; rows: Row[] } | null = null;
+let rowsGeneration = 0;
+
+async function enabledConnectionRows(): Promise<Row[]> {
+  if (rowsCache && Date.now() - rowsCache.at < TOOL_CACHE_MS) return rowsCache.rows;
+  const gen = rowsGeneration;
+  const rows = await getDb().select().from(mcpConnections).where(eq(mcpConnections.enabled, true));
+  if (gen === rowsGeneration) rowsCache = { at: Date.now(), rows };
+  return rows;
 }
 
 /** List tools from every enabled connection with collision-free names. */
 export async function loadExposedMCPTools(reserved: Set<string> = new Set()): Promise<ExposedMCPTool[]> {
-  const rows = await getDb().select().from(mcpConnections).where(eq(mcpConnections.enabled, true));
+  const rows = await enabledConnectionRows();
   const used = new Set(reserved);
   const out: ExposedMCPTool[] = [];
   await Promise.all(rows.map(async (row) => {

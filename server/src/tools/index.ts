@@ -21,6 +21,7 @@ import { searchKnowledge, effectiveKbConfig } from "../kb";
 import type { KBConfig } from "@orbitmind/shared";
 import { saveMemory, searchMemories, reembedMemory, memoryVisibleTo, SCOPES, type Scope } from "../memory";
 import { loadSettings } from "../llm/config";
+import { invalidateSkillsCache } from "../skills";
 import { effectiveRerank, rerankDocuments } from "../llm/rerank";
 import { embed } from "../providers/embedding";
 import { generateImage } from "../providers/image";
@@ -225,6 +226,7 @@ const handlers: Record<string, ToolHandler> = {
         target: skillsTable.name,
         set: { data: { name, description: str(input.description) || prev.description || description, content, files: prev.files ?? [] }, updatedAt: new Date() },
       });
+    invalidateSkillsCache();
     return `Skill ${name} saved.`;
   },
 

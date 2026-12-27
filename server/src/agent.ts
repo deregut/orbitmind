@@ -17,6 +17,9 @@ import { requestApproval, requestInteraction, type InteractionRow } from "./appr
 import { recordUsage, computeCost, usageDate, assertWithinSpendCap } from "./usage";
 import { searchMemories, saveMemory } from "./memory";
 import { searchKnowledge, effectiveKbConfig } from "./kb";
+import { skillsPreamble } from "./skills";
+
+export { formatSkillsList } from "./skills";
 
 /**
  * Agent execution loop: drives an LLM through a conversation, lets it call
@@ -28,6 +31,22 @@ export const MAX_SUBAGENT_DEPTH = 2;
 const HISTORY_LIMIT = AGENT_DEFAULTS.historyMessages;
 /** Consecutive "cut off by the output limit" continuations before giving up. */
 const MAX_TRUNCATION_CONTINUES = 3;
+
+/** Insert a message and move the conversation's active leaf to it, in one
+ *  statement (one round trip). Params: id, conversationId, parentId, role,
+ *  content, parts(json), reasoning, toolCalls(json), model, provider,
+ *  usage(json|null). branch_root_id is the conversation id, as before. */
+export const PERSIST_MESSAGE_SQL = `
+WITH ins AS (
+  INSERT INTO messages (id, conversation_id, parent_id, branch_root_id, role, content, parts, reasoning, tool_calls, model, provider, usage)
+  VALUES ($1, $2, $3, $2, $4, $5, $6::jsonb, $7, $8::jsonb, $9, $10, $11::jsonb)
+  RETURNING id
+), upd AS (
+  UPDATE conversations SET active_leaf_id = (SELECT id FROM ins), updated_at = now()
+  WHERE id = $2
+  RETURNING id
+)
+SELECT id FROM ins`;
 
 /** Effective agent limits: Settings → agent, falling back to AGENT_DEFAULTS. */
 export function agentLimits(settings: Settings | null | undefined): Required<AgentLimits> {
@@ -510,46 +529,6 @@ async function kbPreamble(
   }
 }
 
-/** Format the skill catalogue for the system prompt, capped so a large
- *  skill library cannot crowd out the conversation. */
-export function formatSkillsList(
-  skills: Array<{ name: string; description?: string }>,
-  maxSkills = 50,
-  maxChars = 4000,
-  total = skills.length,
-): string {
-  const lines: string[] = [];
-  let chars = 0;
-  for (const sk of skills.slice(0, maxSkills)) {
-    const desc = (sk.description ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
-    const line = desc ? `- ${sk.name}: ${desc}` : `- ${sk.name}`;
-    if (chars + line.length > maxChars) break;
-    lines.push(line);
-    chars += line.length + 1;
-  }
-  if (!lines.length) return "";
-  const more = total > lines.length ? `\n(and ${total - lines.length} more)` : "";
-  return `\n\nAvailable skills (load one with the skill_load tool when it fits the task):\n${lines.join("\n")}${more}`;
-}
-
-async function skillsPreamble(): Promise<string> {
-  try {
-    // Name + description only (not the full SKILL.md bodies), capped rows.
-    const rows = (await runRaw(
-      `SELECT name, data->>'description' AS description, count(*) OVER () AS total
-       FROM skills ORDER BY name LIMIT 51`,
-    )) as Array<{ name: string; description: string | null; total: number | string }>;
-    return formatSkillsList(
-      rows.map((r) => ({ name: r.name, description: r.description ?? undefined })),
-      50,
-      4000,
-      Number(rows[0]?.total ?? rows.length),
-    );
-  } catch {
-    return "";
-  }
-}
-
 export interface AuxUsageContext {
   providerId: string;
   provider?: ModelProviderConfig | null;
@@ -582,7 +561,9 @@ export async function recordAuxUsage(
   if (!inputTokens) inputTokens = estimateTokens(inputText);
   if (!outputTokens) outputTokens = estimateTokens(outputText);
   const cost = computeCost(ctx.provider, inputTokens, outputTokens);
-  await recordUsage({
+  // Fire-and-forget: usage bookkeeping must not delay the reply. A lost
+  // row only undercounts spend slightly; failures are logged.
+  void recordUsage({
     date: usageDate(),
     conversationId: ctx.conversationId,
     projectId: ctx.projectId,
@@ -605,6 +586,7 @@ async function rollingSummary(
   model: string,
   signal?: AbortSignal,
   usageCtx?: AuxUsageContext,
+  settings?: Settings | null,
 ): Promise<string> {
   const upto = conversation.summaryUpto ? new Date(conversation.summaryUpto).getTime() : 0;
   const fresh = overflow.filter((m) => new Date(m.createdAt).getTime() > upto && (m.role !== "system") && !m.hidden
@@ -624,7 +606,7 @@ async function rollingSummary(
   const chunks: LLMChunk[] = [];
   try {
     // Aux call: respect the spend cap, but fail soft (keep the old summary).
-    await assertWithinSpendCap();
+    await assertWithinSpendCap(settings);
     await adapter.chat({
       model,
       system: "You maintain a running summary of a conversation between a user and an autonomous agent. Merge the previous summary with the new messages into a concise summary (max 400 words) that keeps the user's goal, decisions, facts, files created or changed, what the tools found, what is done and what remains, open questions and user preferences. Output only the summary.",
@@ -653,11 +635,12 @@ async function extractMemories(
   answer: string,
   ctx: { projectId: string | null; conversationId: string; scope?: "global" | "project" },
   usageCtx?: AuxUsageContext,
+  settings?: Settings | null,
 ): Promise<void> {
   if (!userText.trim()) return;
   // Aux call: respect the spend cap, but fail soft (skip extraction).
   try {
-    await assertWithinSpendCap();
+    await assertWithinSpendCap(settings);
   } catch {
     return;
   }
@@ -691,17 +674,28 @@ async function extractMemories(
 export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnResult> {
   const db = getDb();
   const depth = opts.depth ?? 0;
-  const [conversation] = await db.select().from(conversations).where(eq(conversations.id, opts.conversationId));
+  // Independent reads in parallel: each sequential query is a full round
+  // trip on the Neon HTTP driver, and they used to stack up before the
+  // first token. Settings come from the short cache (usually no query).
+  const [[conversation], settings, earlyAgent] = await Promise.all([
+    db.select().from(conversations).where(eq(conversations.id, opts.conversationId)),
+    loadSettings(),
+    opts.agentId ? db.select().from(agents).where(eq(agents.id, opts.agentId)) : Promise.resolve([]),
+  ]);
   if (!conversation) throw new Error("Conversation not found");
 
-  const [project] = conversation.projectId
-    ? await db.select().from(projects).where(eq(projects.id, conversation.projectId))
-    : [];
   const agentId = opts.agentId ?? conversation.agentId ?? undefined;
-  const [agent] = agentId ? await db.select().from(agents).where(eq(agents.id, agentId)) : [];
+  const [[project], agentRows] = await Promise.all([
+    conversation.projectId
+      ? db.select().from(projects).where(eq(projects.id, conversation.projectId))
+      : Promise.resolve([]),
+    agentId && !opts.agentId
+      ? db.select().from(agents).where(eq(agents.id, agentId))
+      : Promise.resolve(earlyAgent),
+  ]);
+  const [agent] = agentRows;
   if (agentId && !agent) throw new Error("Agent not found");
   if (agent && !agent.enabled) throw new Error("Agent is disabled");
-  const settings = await loadSettings();
   const limits = agentLimits(settings);
 
   const override = opts.model ? (opts.providerId && !opts.model.includes(":") ? `${opts.providerId}:${opts.model}` : opts.model) : null;
@@ -830,18 +824,27 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   // ---- persist the user message (attached to the chosen branch) ----
   let lastId: string | null = null;
   const persist = async (values: Omit<typeof messages.$inferInsert, "conversationId" | "branchRootId">) => {
-    const [row] = await db.insert(messages).values({
-      ...values,
-      conversationId: conversation.id,
-      parentId: lastId,
-      branchRootId: conversation.id,
+    // One statement for insert + active-leaf update: two sequential round
+    // trips per persisted message (user, each assistant/tool step) used to
+    // sit on the reply path. Plain parameterized SQL runs identically on
+    // the Neon HTTP and node-postgres drivers; the id is generated here
+    // so the leaf update can reference it inside the same statement.
+    const id = randomUUID();
+    await runRaw(PERSIST_MESSAGE_SQL, [
+      id,
+      conversation.id,
+      lastId,
+      values.role,
+      values.content ?? "",
+      JSON.stringify(values.parts ?? []),
+      values.reasoning ?? null,
+      JSON.stringify(values.toolCalls ?? []),
       model,
-      provider: providerId,
-    }).returning({ id: messages.id });
-    lastId = row!.id;
+      providerId,
+      values.usage === undefined || values.usage === null ? null : JSON.stringify(values.usage),
+    ]);
+    lastId = id;
     emit({ type: "message", id: lastId, role: values.role });
-    // Keep the active leaf current even if the run is interrupted.
-    await db.update(conversations).set({ activeLeafId: lastId, updatedAt: new Date() }).where(eq(conversations.id, conversation.id));
   };
   if (opts.parentId !== undefined) {
     if (opts.parentId) {
@@ -881,15 +884,23 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   };
   const summaryP: Promise<string> = branch.length > historyLimit
     ? (settings?.memory?.autoSummarize
-      ? rollingSummary(conversation, branch.slice(0, -historyLimit), adapter, model, opts.signal, auxUsage)
+      ? rollingSummary(conversation, branch.slice(0, -historyLimit), adapter, model, opts.signal, auxUsage, settings)
       : Promise.resolve(conversation.summary ?? ""))
     : Promise.resolve("");
-  const [memoryText, kbText, summary, skillsText] = await Promise.all([
+  const [memoryText, kbText, summary, skillsText, todoText] = await Promise.all([
     (memoryP ?? memoryPreamble(settings, lastUserText, retrievalCtx, opts.signal)).catch(() => ""),
     (kbP ?? kbPreamble(settings, lastUserText, conversation.projectId, project?.kbConfig as Partial<KBConfig> | null, opts.signal)).catch(() => ""),
     summaryP,
     // Skill discovery only matters when the model can actually load one.
     toolDefs.some((t) => t.name === "skill_load") ? skillsPreamble() : Promise.resolve(""),
+    // Read back the persisted todo list (only when the model can update
+    // it), alongside retrieval instead of after it.
+    toolDefs.some((t) => t.name === "todo")
+      ? db.select({ items: todos.items }).from(todos)
+          .where(eq(todos.conversationId, conversation.id))
+          .then((rows) => formatTodoPreamble(rows[0]?.items))
+          .catch(() => "")
+      : Promise.resolve(""),
   ]);
   // Behaviour: the agent's own prompt (or the default identity), then the
   // standing rules from Settings, then the project's instructions. Each
@@ -898,13 +909,6 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   const sections = [identity];
   if (limits.rules.trim()) sections.push(`Rules that always apply:\n${limits.rules.trim()}`);
   if (project?.instructions?.trim() && project.instructions.trim() !== identity) sections.push(`Project instructions:\n${project.instructions.trim()}`);
-  // Read back the persisted todo list (only when the model can update it).
-  const todoText = toolDefs.some((t) => t.name === "todo")
-    ? await db.select({ items: todos.items }).from(todos)
-        .where(eq(todos.conversationId, conversation.id))
-        .then((rows) => formatTodoPreamble(rows[0]?.items))
-        .catch(() => "")
-    : "";
   const sysPrompt = sections.join("\n\n")
     + (unattended ? "\n\nYou are running unattended (no human is watching). Do not wait for confirmation: make reasonable decisions, note your assumptions, and carry the task through to the end." : "")
     + (summary ? `\n\nSummary of earlier conversation:\n${summary}` : "")
@@ -1018,7 +1022,11 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     total.outputTokens += stepUsage.outputTokens;
     total.cost += cost;
     emit({ type: "usage", ...stepUsage, cost });
-    await recordUsage({
+    // Fire-and-forget: the insert used to sit between the last token and
+    // the persisted reply / done event. The next step's spend-cap check
+    // may therefore miss this row by a few ms — a negligible undercount
+    // against a cap, traded for one less round trip per step.
+    void recordUsage({
       date: usageDate(),
       conversationId: conversation.id,
       projectId: conversation.projectId,
@@ -1043,7 +1051,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     if (cut < 2) return false;
     // Aux call: respect the spend cap, but fail soft (caller trims instead).
     try {
-      await assertWithinSpendCap();
+      await assertWithinSpendCap(settings);
     } catch {
       return false;
     }
@@ -1100,7 +1108,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   try {
     while (steps < maxSteps) {
       try {
-        await assertWithinSpendCap();
+        await assertWithinSpendCap(settings);
       } catch (e) {
         stoppedReason = "spend_cap";
         finalText = (e as Error).message;
@@ -1249,7 +1257,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     return text;
   }
 
-  await db.update(conversations).set({ updatedAt: new Date(), activeLeafId: lastId }).where(eq(conversations.id, conversation.id));
+  // No final conversation update: every persist above already moved the
+  // active leaf and bumped updated_at in the same statement.
 
   // Only real chats feed auto-extraction: task/scheduler/A2A/subagent runs
   // (kind "task" or unset) must not write memories from their prompts, and
@@ -1258,7 +1267,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   if (stoppedReason === "completed" && depth === 0 && opts.kind === "chat" && opts.extractMemories !== false && settings?.memory?.enabled && settings.memory.autoExtract) {
     const scopeSetting = settings.memory.extractScope ?? "auto";
     const scope = scopeSetting === "global" || !conversation.projectId ? "global" : "project";
-    if (!(scopeSetting === "project" && !conversation.projectId)) extractMemories(adapter, model, lastUserText, finalText, { projectId: conversation.projectId, conversationId: conversation.id, scope }, auxUsage)
+    if (!(scopeSetting === "project" && !conversation.projectId)) extractMemories(adapter, model, lastUserText, finalText, { projectId: conversation.projectId, conversationId: conversation.id, scope }, auxUsage, settings)
       .catch((e) => console.warn("[memory] auto-extract failed:", (e as Error).message));
   }
 

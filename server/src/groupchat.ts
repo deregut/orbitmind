@@ -76,7 +76,7 @@ async function quickPick(moderator: AgentRow, transcript: string, names: string[
   const prompt = transcript.slice(-12_000);
   // A real LLM call like any other: respect the spend cap before it and
   // record its usage after, or moderator mode spends invisibly.
-  await assertWithinSpendCap();
+  await assertWithinSpendCap(settings);
   let out = "";
   const chunks: LLMChunk[] = [];
   await adapter.chat({

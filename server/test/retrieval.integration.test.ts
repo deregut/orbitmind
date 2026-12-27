@@ -38,6 +38,7 @@ const data = {
 };
 if (row) await db.update(schema.settingsTable).set({ data }).where(eq(schema.settingsTable.id, "singleton"));
 else await db.insert(schema.settingsTable).values({ id: "singleton", data, updatedAt: new Date() });
+(await import("../src/llm/config")).invalidateSettingsCache();
 await db.delete(schema.kbChunks);
 await db.delete(schema.kbDocuments);
 await db.delete(schema.mcpConnections);
@@ -79,4 +80,5 @@ srv.close();
 // Leave settings as they were for the other test files.
 if (row) await db.update(schema.settingsTable).set({ data: row.data }).where(eq(schema.settingsTable.id, "singleton"));
 else await db.delete(schema.settingsTable);
+(await import("../src/llm/config")).invalidateSettingsCache();
 }, 60_000);
