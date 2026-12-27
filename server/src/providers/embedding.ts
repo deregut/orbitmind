@@ -96,9 +96,36 @@ async function embedBatch(cfg: EmbeddingConfig, texts: string[], purpose: EmbedP
  *  - otherwise ("auto") the first chat provider with an embeddingModel
  *  - otherwise the deterministic hash fallback
  */
+/**
+ * Query embeddings are cached for a few minutes, and concurrent requests for
+ * the same text share one call: memory recall and knowledge-base search embed
+ * the same user message on every turn.
+ */
+const QUERY_CACHE_MS = 5 * 60_000;
+const QUERY_CACHE_MAX = 500;
+const queryCache = new Map<string, { at: number; out: Promise<EmbedOutput> }>();
+
+export function clearQueryEmbeddingCache(): void {
+  queryCache.clear();
+}
+
 export async function embed(texts: string[], purpose: EmbedPurpose = "document", settings?: Settings | null): Promise<EmbedOutput> {
   if (texts.length === 0) return { vectors: [], provider: "none", model: "" };
   const s = settings === undefined ? await loadSettings().catch(() => null) : settings;
+  if (purpose === "query" && texts.length === 1) {
+    const key = JSON.stringify([s?.embedding ?? null, s?.models?.map((m) => [m.id, m.embeddingModel, m.baseUrl]) ?? null, texts[0]]);
+    const hit = queryCache.get(key);
+    if (hit && Date.now() - hit.at < QUERY_CACHE_MS) return hit.out;
+    const out = embedUncached(texts, purpose, s);
+    queryCache.set(key, { at: Date.now(), out });
+    out.catch(() => queryCache.delete(key));
+    if (queryCache.size > QUERY_CACHE_MAX) queryCache.delete(queryCache.keys().next().value!);
+    return out;
+  }
+  return embedUncached(texts, purpose, s);
+}
+
+async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings | null): Promise<EmbedOutput> {
   const cfg = s?.embedding;
   if (cfg && cfg.provider !== "auto") {
     const vectors: number[][] = [];

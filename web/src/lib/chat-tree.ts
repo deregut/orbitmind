@@ -134,3 +134,27 @@ export function formatTokens(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K`;
   return String(n);
 }
+
+/**
+ * Split Markdown into top-level blocks at blank lines outside code fences.
+ * While a reply streams, every block but the last is final and is rendered
+ * once; only the growing last block is re-rendered.
+ */
+export function splitBlocks(text: string): string[] {
+  const out: string[] = [];
+  let cur: string[] = [];
+  let fence: string | null = null;
+  for (const line of text.split("\n")) {
+    const m = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (m) fence = fence === null ? m[1]![0]! : (m[1]![0] === fence ? null : fence);
+    if (fence === null && line.trim() === "" && cur.length && cur.some((l) => l.trim())) {
+      out.push(cur.join("\n"));
+      cur = [];
+      continue;
+    }
+    cur.push(line);
+  }
+  out.push(cur.join("\n"));
+  return out;
+}
+

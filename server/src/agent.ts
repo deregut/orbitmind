@@ -506,6 +506,14 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     apiKey: resolved?.apiKey ?? "",
   });
 
+  // Retrieval for the new message starts now and runs alongside the tool
+  // listing, history load and summary below (it used to run one after the
+  // other, each with its own embedding call, before the first token).
+  const retrievalCtx = { projectId: conversation.projectId, conversationId: conversation.id };
+  const earlyQuery = !opts.regenerate && opts.userInput?.trim() ? opts.userInput : null;
+  const memoryP = earlyQuery ? memoryPreamble(settings, earlyQuery, retrievalCtx) : null;
+  const kbP = earlyQuery ? kbPreamble(settings, earlyQuery, conversation.projectId) : null;
+
   // ---- tools ----
   const allowed = ((agent?.tools as string[]) ?? []).filter(Boolean);
   let builtins: ToolSpec[] = getToolDefinitions().map((t) => ({
@@ -648,12 +656,16 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   const history = toChatHistory(branch.slice(-historyLimit));
   if (!history.length) throw new Error("Nothing to respond to: send a message first.");
   const lastUserText = [...fullBranch].reverse().find((m) => m.role === "user")?.content ?? "";
-  let summary = "";
-  if (branch.length > historyLimit) {
-    summary = settings?.memory?.autoSummarize
-      ? await rollingSummary(conversation, branch.slice(0, -historyLimit), adapter, model, opts.signal)
-      : conversation.summary ?? "";
-  }
+  const summaryP: Promise<string> = branch.length > historyLimit
+    ? (settings?.memory?.autoSummarize
+      ? rollingSummary(conversation, branch.slice(0, -historyLimit), adapter, model, opts.signal)
+      : Promise.resolve(conversation.summary ?? ""))
+    : Promise.resolve("");
+  const [memoryText, kbText, summary] = await Promise.all([
+    (memoryP ?? memoryPreamble(settings, lastUserText, retrievalCtx)).catch(() => ""),
+    (kbP ?? kbPreamble(settings, lastUserText, conversation.projectId)).catch(() => ""),
+    summaryP,
+  ]);
   // Behaviour: the agent's own prompt (or the default identity), then the
   // standing rules from Settings, then the project's instructions. Each
   // level adds to the one above instead of replacing it.
@@ -664,8 +676,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   const sysPrompt = sections.join("\n\n")
     + (unattended ? "\n\nYou are running unattended (no human is watching). Do not wait for confirmation: make reasonable decisions, note your assumptions, and carry the task through to the end." : "")
     + (summary ? `\n\nSummary of earlier conversation:\n${summary}` : "")
-    + (await memoryPreamble(settings, lastUserText, { projectId: conversation.projectId, conversationId: conversation.id }))
-    + (await kbPreamble(settings, lastUserText, conversation.projectId));
+    + memoryText
+    + kbText;
 
   const generation = mergeGeneration(
     limits.generation,

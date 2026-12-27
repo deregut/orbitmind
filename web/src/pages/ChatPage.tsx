@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/client";
 import { t } from "../lib/i18n";
 import { renderMarkdown, renderMermaidIn } from "../lib/markdown";
 import { streamGet, streamPost } from "../lib/sse";
 import {
-  buildTree, deepestLeaf, download, pathTo, siblingsOf, toMarkdown, toTurns, turnUsage, formatTokens,
+  buildTree, deepestLeaf, download, pathTo, siblingsOf, toMarkdown, toTurns, turnUsage, formatTokens, splitBlocks,
   type ChatMessage, type Turn,
 } from "../lib/chat-tree";
 import { Button } from "../components/ui/button";
@@ -61,6 +61,26 @@ type ServerEvent =
   | { type: "remote_end" }
   | { type: "idle" };
 
+/** Apply one stream event to the live turn (pure, so events can be batched). */
+function reduceLive(cur: Live | null, e: ServerEvent): Live | null {
+  if (!cur) return cur;
+  switch (e.type) {
+    case "step": return cur.steps > 0 ? { ...cur, steps: e.step, text: cur.text ? cur.text + "\n\n" : cur.text } : { ...cur, steps: e.step };
+    case "text": return { ...cur, text: cur.text + e.delta };
+    case "reasoning": return { ...cur, reasoning: cur.reasoning + e.delta };
+    case "tool_call": return { ...cur, tools: [...cur.tools, { id: e.id, name: e.name, arguments: e.arguments }] };
+    case "tool_result": return {
+      ...cur,
+      tools: cur.tools.map((tl) => (tl.id === e.id ? { ...tl, ok: e.ok, output: e.output } : tl)),
+      interactions: cur.interactions.filter((i) => i.toolName !== e.name),
+    };
+    case "interaction": return cur.interactions.some((i) => i.id === e.interaction.id) ? cur : { ...cur, interactions: [...cur.interactions, e.interaction] };
+    case "attached": return e.remote ? { ...cur, remote: true } : cur;
+    case "compaction": return { ...cur, compactions: [...cur.compactions, { beforeTokens: e.beforeTokens, afterTokens: e.afterTokens }] };
+    default: return cur;
+  }
+}
+
 export function ChatPage() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -69,14 +89,15 @@ export function ChatPage() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conv, setConv] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState("");
   const [live, setLive] = useState<Live | null>(null);
   // While regenerating or re-sending an edit, the turns being replaced are hidden.
   const [cutAt, setCutAt] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const [filter, setFilter] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  /** Follow new output only while the reader is at the bottom. */
+  const stick = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
   /** How the last run ended, when the owner may want to continue it. */
   const [stopped, setStopped] = useState<"max_steps" | "error" | null>(null);
@@ -84,14 +105,26 @@ export function ChatPage() {
   const liveConv = useRef<string | null>(null);
 
   const loadList = useCallback(() => api.get<Conversation[]>("/api/conversations").then(setConversations).catch(() => {}), []);
-  const loadConv = useCallback(async (convId: string) => {
+  /** Messages already loaded, per conversation, so a finished turn only
+   *  fetches what it added. */
+  const loaded = useRef<{ convId: string; messages: ChatMessage[] } | null>(null);
+  const loadConv = useCallback(async (convId: string, incremental = false) => {
+    const prev = incremental && loaded.current?.convId === convId ? loaded.current.messages : null;
+    const since = prev?.length ? prev.reduce((a, m) => (m.createdAt > a ? m.createdAt : a), prev[0]!.createdAt) : null;
     const [c, msgs] = await Promise.all([
       api.get<Conversation>(`/api/conversations/${convId}`),
-      api.get<ChatMessage[]>(`/api/conversations/${convId}/messages`),
+      api.get<ChatMessage[]>(`/api/conversations/${convId}/messages${since ? `?since=${encodeURIComponent(since)}` : ""}`),
     ]);
+    let next = msgs;
+    if (prev && since) {
+      const byId = new Map(prev.map((m) => [m.id, m]));
+      for (const m of msgs) byId.set(m.id, m);
+      next = [...byId.values()];
+    }
+    loaded.current = { convId, messages: next };
     setConv(c);
     setModelDraft(c.model ?? "");
-    setMessages(msgs);
+    setMessages(next);
   }, []);
 
   useEffect(() => { loadList(); }, [loadList]);
@@ -105,7 +138,40 @@ export function ChatPage() {
   const path = useMemo(() => pathTo(tree, conv?.activeLeafId), [tree, conv?.activeLeafId]);
   const turns = useMemo(() => toTurns(path), [path]);
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: live ? "auto" : "smooth" }); }, [turns.length, live]);
+  // New turns: jump to the bottom when the reader is there. While streaming,
+  // the live block keeps it pinned (once per frame, see flush below).
+  const contentRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { stick.current = true; }, [id]);
+  // Keep the view pinned to the bottom whenever the content grows (new
+  // turns, streamed text, Markdown that finishes rendering later) while the
+  // reader is at the bottom. One observer instead of a scroll per token.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    let frame = 0;
+    const pin = () => {
+      frame = 0;
+      if (stick.current && el.scrollHeight - el.scrollTop - el.clientHeight > 1) el.scrollTop = el.scrollHeight;
+    };
+    // While streaming, the live turn pins itself once per committed frame
+    // (below); the observer covers everything else, such as Markdown that
+    // finishes rendering after a turn lands.
+    const ro = new ResizeObserver(() => { if (!liveRef.current && !frame) frame = requestAnimationFrame(pin); });
+    ro.observe(content);
+    pin();
+    return () => { ro.disconnect(); if (frame) cancelAnimationFrame(frame); };
+  }, []);
+  const liveRef = useRef(false);
+  liveRef.current = !!live;
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (live && el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [live]);
+  const onScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }, []);
 
   /** Run one streamed agent turn. */
   /** Follow one agent run: a new turn (POST) or one already running (GET). */
@@ -116,40 +182,36 @@ export function ChatPage() {
     const ac = new AbortController();
     abortRef.current = ac;
     liveConv.current = convId;
+    // Events arrive per token; apply them once per animation frame so a
+    // fast stream is one render per frame instead of one per token.
+    let queue: ServerEvent[] = [];
+    let frame = 0;
+    const flush = () => {
+      frame = 0;
+      const batch = queue;
+      queue = [];
+      if (batch.length) setLive((cur) => batch.reduce(reduceLive, cur));
+    };
     try {
       await start((e) => {
-        setLive((cur) => {
-          if (!cur) return cur;
-          switch (e.type) {
-            case "step": return cur.steps > 0 ? { ...cur, steps: e.step, text: cur.text ? cur.text + "\n\n" : cur.text } : { ...cur, steps: e.step };
-            case "text": return { ...cur, text: cur.text + e.delta };
-            case "reasoning": return { ...cur, reasoning: cur.reasoning + e.delta };
-            case "tool_call": return { ...cur, tools: [...cur.tools, { id: e.id, name: e.name, arguments: e.arguments }] };
-            case "tool_result": return {
-              ...cur,
-              tools: cur.tools.map((tl) => (tl.id === e.id ? { ...tl, ok: e.ok, output: e.output } : tl)),
-              interactions: cur.interactions.filter((i) => i.toolName !== e.name),
-            };
-            case "interaction": return { ...cur, interactions: [...cur.interactions, e.interaction] };
-            default: return cur;
-          }
-        });
+        queue.push(e);
+        if (!frame) frame = requestAnimationFrame(flush);
         if (e.type === "error") { setError(e.message); setStopped("error"); }
-        if (e.type === "attached" && e.remote) setLive((l) => (l ? { ...l, remote: true } : l));
-        if (e.type === "compaction") setLive((l) => (l ? { ...l, compactions: [...l.compactions, { beforeTokens: e.beforeTokens, afterTokens: e.afterTokens }] } : l));
-        if (e.type === "refresh") loadConv(convId).catch(() => {});
+        if (e.type === "refresh") loadConv(convId, true).catch(() => {});
         if (e.type === "done" && e.result.stoppedReason === "max_steps") setStopped("max_steps");
       }, ac.signal);
     } catch (e) {
       if ((e as Error).name !== "AbortError") setError((e as Error).message);
     } finally {
+      if (frame) cancelAnimationFrame(frame);
+      flush();
       // A newer stream (another conversation) may own the view by now.
       if (abortRef.current === ac) {
         abortRef.current = null;
         liveConv.current = null;
         setLive(null);
         setCutAt(null);
-        await loadConv(convId).catch(() => {});
+        await loadConv(convId, true).catch(() => {});
         loadList();
       }
     }
@@ -200,10 +262,10 @@ export function ChatPage() {
     setConv(c);
   };
 
-  const send = async () => {
-    const text = input.trim();
+  const send = async (raw: string) => {
+    const text = raw.trim();
     if (!text || live) return;
-    setInput("");
+    stick.current = true;
     let convId = id;
     if (!convId) {
       try {
@@ -267,27 +329,25 @@ export function ChatPage() {
     else download(`${safe}.json`, JSON.stringify({ title, exportedAt: new Date().toISOString(), messages: path, allMessages: messages }, null, 2), "application/json");
   };
 
-  const shown = conversations.filter((c) => !filter || c.title.toLowerCase().includes(filter.toLowerCase()));
+  // Stable callbacks for the memoized turns: they read the latest closures.
+  const handlers = useRef({ regenerate, editAndResend, switchBranch, rename, remove });
+  handlers.current = { regenerate, editAndResend, switchBranch, rename, remove };
+  const onRegenerate = useCallback((turn: Turn) => handlers.current.regenerate(turn), []);
+  const onEdit = useCallback((m: ChatMessage, text: string) => handlers.current.editAndResend(m, text), []);
+  const onSwitch = useCallback((m: ChatMessage) => { void handlers.current.switchBranch(m); }, []);
+  const onRename = useCallback((c: Conversation) => { void handlers.current.rename(c); }, []);
+  const onRemove = useCallback((c: Conversation) => { void handlers.current.remove(c); }, []);
+  const onOpen = useCallback((cid: string) => navigate(`/chat/${cid}`), [navigate]);
+  const shownTurns = useMemo(() => visibleTurns(turns, live ? cutAt : null), [turns, live ? cutAt : null]);
+  const busy = !!live;
 
   return (
     <div className="h-full flex relative">
       {/* conversation list (phone: hidden until opened) */}
       {listOpen && <div className="md:hidden absolute inset-0 z-20 bg-black/50" onClick={() => setListOpen(false)} />}
       <aside className={`${listOpen ? "flex" : "hidden"} md:flex w-64 md:w-60 shrink-0 border-r border-ink-700 flex-col bg-ink-900 md:bg-transparent absolute md:static inset-y-0 left-0 z-30`}>
-        <div className="p-3 space-y-2 border-b border-ink-700">
-          <Button variant="accent" size="sm" className="w-full justify-center" onClick={() => navigate("/chat")}>+ {t("chat.new")}</Button>
-          <Input placeholder={t("common.search")} value={filter} onChange={(e) => setFilter(e.target.value)} className="h-8" />
-        </div>
-        <div className="flex-1 overflow-y-auto py-1">
-          {shown.map((c) => (
-            <div key={c.id} className={`group flex items-center px-3 py-1.5 text-sm cursor-pointer ${c.id === id ? "bg-ink-800 text-slate-100" : "text-slate-400 hover:bg-ink-800/60"}`}
-              onClick={() => navigate(`/chat/${c.id}`)}>
-              <span className="flex-1 truncate">{c.title}</span>
-              <button className="md:hidden md:group-hover:block px-1 text-xs text-slate-500 hover:text-slate-200" title={t("chat.titleEdit")} onClick={(e) => { e.stopPropagation(); rename(c); }}>✎</button>
-              <button className="md:hidden md:group-hover:block px-1 text-xs text-slate-500 hover:text-red-400" title={t("common.delete")} onClick={(e) => { e.stopPropagation(); remove(c); }}>✕</button>
-            </div>
-          ))}
-        </div>
+        <ConversationList conversations={conversations} activeId={id} onNew={() => navigate("/chat")}
+          onOpen={onOpen} onRename={onRename} onRemove={onRemove} />
       </aside>
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -311,18 +371,15 @@ export function ChatPage() {
           )}
         </header>
 
-        <div className="flex-1 overflow-y-auto px-4 py-6">
-          <div className="max-w-3xl mx-auto space-y-4">
+        <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto px-4 py-6">
+          <div ref={contentRef} className="max-w-3xl mx-auto space-y-4">
             {turns.length === 0 && !live && (
               <div className="text-center text-slate-500 py-20">
                 <div className="text-5xl mb-4">🛰️</div>
                 <p>{t("chat.emptyState")}</p>
               </div>
             )}
-            {visibleTurns(turns, live ? cutAt : null).map((turn) => (
-              <TurnView key={turn.head.id} turn={turn} tree={tree} busy={!!live}
-                onRegenerate={() => regenerate(turn)} onEdit={editAndResend} onSwitch={switchBranch} />
-            ))}
+            <TurnList turns={shownTurns} tree={tree} busy={busy} onRegenerate={onRegenerate} onEdit={onEdit} onSwitch={onSwitch} />
             {live && <LiveTurn live={live} />}
             {!live && stopped && id && (
               <div className="flex items-center gap-3 text-sm text-slate-400">
@@ -339,23 +396,7 @@ export function ChatPage() {
           <GenerationFields value={conv?.generation} onChange={saveGeneration} />
         </Modal>
 
-        <footer className="border-t border-ink-700 p-4">
-          <div className="max-w-3xl mx-auto flex items-end gap-2">
-            <Textarea
-              rows={Math.min(8, Math.max(1, input.split("\n").length))}
-              placeholder={t("chat.placeholder")}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); } }}
-              className="min-h-[44px]"
-            />
-            {live ? (
-              <Button variant="danger" onClick={stop}>{t("chat.stop")}</Button>
-            ) : (
-              <Button variant="accent" onClick={send} disabled={!input.trim()}>{t("chat.send")}</Button>
-            )}
-          </div>
-        </footer>
+        <Composer busy={busy} onSend={send} onStop={stop} />
       </div>
     </div>
   );
@@ -374,11 +415,93 @@ function BranchSwitcher({ tree, msg, onSwitch, busy }: { tree: ReturnType<typeof
   );
 }
 
-function TurnView({ turn, tree, busy, onRegenerate, onEdit, onSwitch }: {
+/** The input box. Its text lives here, so typing re-renders only this. */
+const Composer = memo(function Composer({ busy, onSend, onStop }: { busy: boolean; onSend: (text: string) => void; onStop: () => void }) {
+  const [input, setInput] = useState("");
+  const submit = () => {
+    if (!input.trim() || busy) return;
+    const text = input;
+    setInput("");
+    onSend(text);
+  };
+  return (
+    <footer className="border-t border-ink-700 p-4">
+      <div className="max-w-3xl mx-auto flex items-end gap-2">
+        <Textarea
+          rows={Math.min(8, Math.max(1, input.split("\n").length))}
+          placeholder={t("chat.placeholder")}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }}
+          className="min-h-[44px]"
+        />
+        {busy ? (
+          <Button variant="danger" onClick={onStop}>{t("chat.stop")}</Button>
+        ) : (
+          <Button variant="accent" onClick={submit} disabled={!input.trim()}>{t("chat.send")}</Button>
+        )}
+      </div>
+    </footer>
+  );
+});
+
+/** The conversation list, with its own search box. */
+const ConversationList = memo(function ConversationList({ conversations, activeId, onNew, onOpen, onRename, onRemove }: {
+  conversations: Conversation[];
+  activeId?: string;
+  onNew: () => void;
+  onOpen: (id: string) => void;
+  onRename: (c: Conversation) => void;
+  onRemove: (c: Conversation) => void;
+}) {
+  const [filter, setFilter] = useState("");
+  const shown = useMemo(() => {
+    const f = filter.toLowerCase();
+    return f ? conversations.filter((c) => c.title.toLowerCase().includes(f)) : conversations;
+  }, [conversations, filter]);
+  return (
+    <>
+      <div className="p-3 space-y-2 border-b border-ink-700">
+        <Button variant="accent" size="sm" className="w-full justify-center" onClick={onNew}>+ {t("chat.new")}</Button>
+        <Input placeholder={t("common.search")} value={filter} onChange={(e) => setFilter(e.target.value)} className="h-8" />
+      </div>
+      <div className="flex-1 overflow-y-auto py-1">
+        {shown.map((c) => (
+          <div key={c.id} className={`group flex items-center px-3 py-1.5 text-sm cursor-pointer ${c.id === activeId ? "bg-ink-800 text-slate-100" : "text-slate-400 hover:bg-ink-800/60"}`}
+            onClick={() => onOpen(c.id)}>
+            <span className="flex-1 truncate">{c.title}</span>
+            <button className="md:hidden md:group-hover:block px-1 text-xs text-slate-500 hover:text-slate-200" title={t("chat.titleEdit")} onClick={(e) => { e.stopPropagation(); onRename(c); }}>✎</button>
+            <button className="md:hidden md:group-hover:block px-1 text-xs text-slate-500 hover:text-red-400" title={t("common.delete")} onClick={(e) => { e.stopPropagation(); onRemove(c); }}>✕</button>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+});
+
+/** Finished turns. Memoized: streaming a new reply does not re-render them. */
+const TurnList = memo(function TurnList({ turns, tree, busy, onRegenerate, onEdit, onSwitch }: {
+  turns: Turn[];
+  tree: ReturnType<typeof buildTree>;
+  busy: boolean;
+  onRegenerate: (turn: Turn) => void;
+  onEdit: (m: ChatMessage, text: string) => void;
+  onSwitch: (m: ChatMessage) => void;
+}) {
+  return (
+    <>
+      {turns.map((turn) => (
+        <TurnView key={turn.head.id} turn={turn} tree={tree} busy={busy} onRegenerate={onRegenerate} onEdit={onEdit} onSwitch={onSwitch} />
+      ))}
+    </>
+  );
+});
+
+const TurnView = memo(function TurnView({ turn, tree, busy, onRegenerate, onEdit, onSwitch }: {
   turn: Turn;
   tree: ReturnType<typeof buildTree>;
   busy: boolean;
-  onRegenerate: () => void;
+  onRegenerate: (turn: Turn) => void;
   onEdit: (m: ChatMessage, text: string) => void;
   onSwitch: (m: ChatMessage) => void;
 }) {
@@ -442,11 +565,11 @@ function TurnView({ turn, tree, busy, onRegenerate, onEdit, onSwitch }: {
           </span>
         )}
         <button className="text-xs text-slate-500 hover:text-slate-200" onClick={() => navigator.clipboard.writeText(finalText)}>{t("chat.copy")}</button>
-        <button className="text-xs text-slate-500 hover:text-slate-200" disabled={busy} onClick={onRegenerate}>{t("chat.regenerate")}</button>
+        <button className="text-xs text-slate-500 hover:text-slate-200" disabled={busy} onClick={() => onRegenerate(turn)}>{t("chat.regenerate")}</button>
       </div>
     </div>
   );
-}
+});
 
 function visibleTurns(turns: Turn[], cutAt: string | null): Turn[] {
   if (!cutAt) return turns;
@@ -468,7 +591,7 @@ function LiveTurn({ live }: { live: Live }) {
         {live.reasoning && <Reasoning text={live.reasoning} open />}
         {live.tools.map((tl) => <ToolCard key={tl.id} name={tl.name} args={tl.arguments} ok={tl.ok} output={tl.output} />)}
         {live.interactions.map((it) => <InteractionCard key={it.id} item={it} />)}
-        {live.text ? <Markdown text={live.text} streaming /> : <span className="text-slate-500 text-sm animate-pulse">{t("chat.thinking")}</span>}
+        {live.text ? <StreamingMarkdown text={live.text} /> : <span className="text-slate-500 text-sm animate-pulse">{t("chat.thinking")}</span>}
       </div>
     </>
   );
@@ -527,6 +650,23 @@ function ToolCard({ name, args, ok, output }: { name: string; args: string; ok?:
 
 function prettyJson(s: string): string {
   try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; }
+}
+
+/** A finished block: rendered once, never again while the reply grows. */
+const MarkdownBlock = memo(function MarkdownBlock({ text }: { text: string }) {
+  return <Markdown text={text} />;
+});
+
+/** A streaming reply: final blocks render once, the last one every 120 ms. */
+function StreamingMarkdown({ text }: { text: string }) {
+  const blocks = splitBlocks(text);
+  const last = blocks.pop() ?? "";
+  return (
+    <div className="md-content text-sm space-y-0">
+      {blocks.map((b, i) => <MarkdownBlock key={i} text={b} />)}
+      <Markdown text={last} streaming />
+    </div>
+  );
 }
 
 /** Sanitized Markdown; while streaming, re-render at most every 120 ms. */

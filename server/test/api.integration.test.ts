@@ -362,4 +362,20 @@ describe.skipIf(!hasDb)("HTTP API (auth, permissions, approvals, schedules, back
     const fixed = await (await call(`/api/projects/${old!.id}`)).json();
     expect(fixed.filesRoot).toMatch(/^projects\/legacy-one-[0-9a-f]{8}$/);
   });
+
+  it("returns only new messages with ?since, and a light conversation list", async () => {
+    const conv = await (await call("/api/conversations", { method: "POST", json: { title: "since" } })).json();
+    const a = await (await call(`/api/conversations/${conv.id}/messages`, { method: "POST", json: { role: "user", content: "first" } })).json();
+    await new Promise((r) => setTimeout(r, 20));
+    const b = await (await call(`/api/conversations/${conv.id}/messages`, { method: "POST", json: { role: "assistant", content: "second", parentId: a.id } })).json();
+    const all = await (await call(`/api/conversations/${conv.id}/messages`)).json();
+    expect(all.length).toBe(2);
+    const newer = await (await call(`/api/conversations/${conv.id}/messages?since=${encodeURIComponent(b.createdAt)}`)).json();
+    expect(newer.map((m: { id: string }) => m.id)).toEqual([b.id]);
+    expect((await call(`/api/conversations/${conv.id}/messages?since=nope`)).status).toBe(400);
+    const list = await (await call("/api/conversations")).json();
+    const row = list.find((c: { id: string }) => c.id === conv.id);
+    expect(row.title).toBe("since");
+    expect(row).not.toHaveProperty("summary");
+  });
 });
