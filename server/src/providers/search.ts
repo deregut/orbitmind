@@ -14,8 +14,18 @@ const s = (v: unknown) => (typeof v === "string" ? v : v === undefined || v === 
 export async function searchWeb(cfg: SearchConfig | undefined, query: string, count = 5): Promise<SearchResult[]> {
   const provider = cfg?.provider ?? "duckduckgo";
   const n = Math.max(1, Math.min(count, 20));
-  const key = await keyFor(cfg?.keyRef);
   const base = cfg?.baseUrl ? trimSlash(cfg.baseUrl) : "";
+  // Effective target per provider (custom: its templated URL); the vault key
+  // is bound to that host only.
+  const DEFAULT_BASE: Record<string, string> = {
+    tavily: "https://api.tavily.com",
+    serper: "https://google.serper.dev",
+    google: "https://www.googleapis.com",
+    exa: "https://api.exa.ai",
+    jina: "https://s.jina.ai",
+  };
+  const target = provider === "custom" ? cfg?.custom?.url ?? "" : base || DEFAULT_BASE[provider] || "";
+  const key = provider === "duckduckgo" || provider === "custom" ? "" : await keyFor(cfg?.keyRef, target);
   const need = (what: string) => { if (!key) throw new Error(`${provider} search needs an API key (${what})`); };
 
   switch (provider) {
@@ -31,7 +41,7 @@ export async function searchWeb(cfg: SearchConfig | undefined, query: string, co
     }
     case "tavily": {
       need("Bearer");
-      const j = (await providerFetch("Tavily", `${base || "https://api.tavily.com"}/search`, {
+      const j = (await providerFetch("Tavily", `${target}/search`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
         body: JSON.stringify({ query, max_results: n }),
@@ -40,7 +50,7 @@ export async function searchWeb(cfg: SearchConfig | undefined, query: string, co
     }
     case "serper": {
       need("X-API-KEY");
-      const j = (await providerFetch("Serper", `${base || "https://google.serper.dev"}/search`, {
+      const j = (await providerFetch("Serper", `${target}/search`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-api-key": key },
         body: JSON.stringify({ q: query, num: n }),
@@ -50,7 +60,7 @@ export async function searchWeb(cfg: SearchConfig | undefined, query: string, co
     case "google": {
       need("API key");
       if (!cfg?.engineId) throw new Error("Google Programmable Search needs an engine id (cx)");
-      const u = new URL(`${base || "https://www.googleapis.com"}/customsearch/v1`);
+      const u = new URL(`${target}/customsearch/v1`);
       u.searchParams.set("key", key);
       u.searchParams.set("cx", cfg.engineId);
       u.searchParams.set("q", query);
@@ -60,7 +70,7 @@ export async function searchWeb(cfg: SearchConfig | undefined, query: string, co
     }
     case "exa": {
       need("x-api-key");
-      const j = (await providerFetch("Exa", `${base || "https://api.exa.ai"}/search`, {
+      const j = (await providerFetch("Exa", `${target}/search`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-api-key": key },
         body: JSON.stringify({ query, numResults: n, contents: { text: { maxCharacters: 400 } } }),
@@ -69,7 +79,7 @@ export async function searchWeb(cfg: SearchConfig | undefined, query: string, co
     }
     case "jina": {
       need("Bearer");
-      const u = new URL(`${base || "https://s.jina.ai"}/`);
+      const u = new URL(`${target}/`);
       u.searchParams.set("q", query);
       const j = (await providerFetch("Jina", u.href, { headers: { authorization: `Bearer ${key}`, accept: "application/json", "x-respond-with": "no-content" } })) as { data?: Array<Record<string, unknown>> };
       return (j.data ?? []).slice(0, n).map((r) => ({ title: s(r.title), url: s(r.url), snippet: s(r.description ?? r.content) }));
@@ -77,7 +87,7 @@ export async function searchWeb(cfg: SearchConfig | undefined, query: string, co
     case "custom": {
       if (!cfg?.custom) throw new Error("Custom search provider is not configured");
       const f = { title: "title", url: "url", snippet: "snippet", ...(cfg.custom.fields ?? {}) };
-      const items = await callCustom("Custom search", cfg.custom, { query, count: n, key });
+      const items = await callCustom("Custom search", cfg.custom, { query, count: n }, cfg.keyRef);
       if (!Array.isArray(items)) throw new Error("Custom search: resultPath did not point to an array");
       return items.slice(0, n).map((r) => ({
         title: s((r as Record<string, unknown>)[f.title]),

@@ -1,5 +1,6 @@
 import type { EmbeddingConfig, Settings } from "@orbitmind/shared";
-import { callCustom, keyFor, providerFetch, trimSlash, apiUrl } from "./http";
+import { callCustom, keyFor, providerFetch, trimSlash, apiUrl, estimateInputTokens, recordProviderUsage } from "./http";
+import { assertWithinSpendCap } from "../usage";
 import { embedTexts, hashEmbedding, HASH_EMBED_DIM } from "../llm/embeddings";
 import { loadSettings, resolveEmbedProvider } from "../llm/config";
 
@@ -22,10 +23,23 @@ function checkVectors(name: string, vectors: unknown, expected: number): number[
   return vectors as number[][];
 }
 
-async function embedBatch(cfg: EmbeddingConfig, texts: string[], purpose: EmbedPurpose): Promise<number[][]> {
-  const key = await keyFor(cfg.keyRef);
+/** Default endpoint per provider, used when no baseUrl is configured. The
+ *  vault key is bound to this effective target, never resolved unscoped. */
+const DEFAULT_BASE: Record<string, string> = {
+  openai: "https://api.openai.com/v1",
+  gemini: "https://generativelanguage.googleapis.com/v1beta",
+  cohere: "https://api.cohere.com",
+  voyage: "https://api.voyageai.com",
+  jina: "https://api.jina.ai",
+};
+
+interface BatchResult { vectors: number[][]; reportedTokens?: number }
+
+async function embedBatch(cfg: EmbeddingConfig, texts: string[], purpose: EmbedPurpose): Promise<BatchResult> {
   const model = cfg.model ?? "";
   const base = cfg.baseUrl ? trimSlash(cfg.baseUrl) : "";
+  const target = cfg.provider === "custom" ? cfg.custom?.url ?? "" : base || DEFAULT_BASE[cfg.provider] || "";
+  const key = cfg.provider === "hash" ? "" : await keyFor(cfg.keyRef, target);
   const dims = cfg.dimensions && cfg.dimensions > 0 ? cfg.dimensions : undefined;
   const json = (body: unknown, headers: Record<string, string> = {}) => ({
     method: "POST",
@@ -35,16 +49,16 @@ async function embedBatch(cfg: EmbeddingConfig, texts: string[], purpose: EmbedP
 
   switch (cfg.provider) {
     case "hash":
-      return texts.map((t) => hashEmbedding(t, dims ?? HASH_EMBED_DIM));
+      return { vectors: texts.map((t) => hashEmbedding(t, dims ?? HASH_EMBED_DIM)) };
     case "openai": {
-      const j = (await providerFetch("Embeddings", `${base || "https://api.openai.com/v1"}/embeddings`,
-        json({ model, input: texts, ...(dims ? { dimensions: dims } : {}) }, key ? { authorization: `Bearer ${key}` } : {}))) as { data?: Array<{ embedding: number[]; index?: number }> };
+      const j = (await providerFetch("Embeddings", `${target}/embeddings`,
+        json({ model, input: texts, ...(dims ? { dimensions: dims } : {}) }, key ? { authorization: `Bearer ${key}` } : {}))) as { data?: Array<{ embedding: number[]; index?: number }>; usage?: { prompt_tokens?: number; total_tokens?: number } };
       const data = [...(j.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-      return checkVectors("Embeddings", data.map((d) => d.embedding), texts.length);
+      return { vectors: checkVectors("Embeddings", data.map((d) => d.embedding), texts.length), reportedTokens: j.usage?.prompt_tokens ?? j.usage?.total_tokens };
     }
     case "gemini": {
       const m = model.startsWith("models/") ? model : `models/${model}`;
-      const j = (await providerFetch("Gemini embed", `${base || "https://generativelanguage.googleapis.com/v1beta"}/${m}:batchEmbedContents`,
+      const j = (await providerFetch("Gemini embed", `${target}/${m}:batchEmbedContents`,
         json({
           requests: texts.map((text) => ({
             model: m,
@@ -53,37 +67,37 @@ async function embedBatch(cfg: EmbeddingConfig, texts: string[], purpose: EmbedP
             ...(dims ? { outputDimensionality: dims } : {}),
           })),
         }, { "x-goog-api-key": key }))) as { embeddings?: Array<{ values: number[] }> };
-      return checkVectors("Gemini embed", (j.embeddings ?? []).map((e) => e.values), texts.length);
+      return { vectors: checkVectors("Gemini embed", (j.embeddings ?? []).map((e) => e.values), texts.length) };
     }
     case "cohere": {
-      const j = (await providerFetch("Cohere embed", apiUrl(base || "https://api.cohere.com", "/v2/embed"),
+      const j = (await providerFetch("Cohere embed", apiUrl(target, "/v2/embed"),
         json({
           model, texts, embedding_types: ["float"],
           input_type: purpose === "query" ? "search_query" : "search_document",
           ...(dims ? { output_dimension: dims } : {}),
-        }, { authorization: `Bearer ${key}` }))) as { embeddings?: { float?: number[][] } };
-      return checkVectors("Cohere embed", j.embeddings?.float, texts.length);
+        }, { authorization: `Bearer ${key}` }))) as { embeddings?: { float?: number[][] }; meta?: { billed_units?: { input_tokens?: number } } };
+      return { vectors: checkVectors("Cohere embed", j.embeddings?.float, texts.length), reportedTokens: j.meta?.billed_units?.input_tokens };
     }
     case "voyage": {
-      const j = (await providerFetch("Voyage embed", apiUrl(base || "https://api.voyageai.com", "/v1/embeddings"),
-        json({ model, input: texts, input_type: purpose, ...(dims ? { output_dimension: dims } : {}) }, { authorization: `Bearer ${key}` }))) as { data?: Array<{ embedding: number[]; index?: number }> };
+      const j = (await providerFetch("Voyage embed", apiUrl(target, "/v1/embeddings"),
+        json({ model, input: texts, input_type: purpose, ...(dims ? { output_dimension: dims } : {}) }, { authorization: `Bearer ${key}` }))) as { data?: Array<{ embedding: number[]; index?: number }>; usage?: { total_tokens?: number } };
       const data = [...(j.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-      return checkVectors("Voyage embed", data.map((d) => d.embedding), texts.length);
+      return { vectors: checkVectors("Voyage embed", data.map((d) => d.embedding), texts.length), reportedTokens: j.usage?.total_tokens };
     }
     case "jina": {
-      const j = (await providerFetch("Jina embed", apiUrl(base || "https://api.jina.ai", "/v1/embeddings"),
+      const j = (await providerFetch("Jina embed", apiUrl(target, "/v1/embeddings"),
         json({
           model, input: texts,
           task: purpose === "query" ? "retrieval.query" : "retrieval.passage",
           ...(dims ? { dimensions: dims } : {}),
-        }, { authorization: `Bearer ${key}` }))) as { data?: Array<{ embedding: number[]; index?: number }> };
+        }, { authorization: `Bearer ${key}` }))) as { data?: Array<{ embedding: number[]; index?: number }>; usage?: { total_tokens?: number } };
       const data = [...(j.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-      return checkVectors("Jina embed", data.map((d) => d.embedding), texts.length);
+      return { vectors: checkVectors("Jina embed", data.map((d) => d.embedding), texts.length), reportedTokens: j.usage?.total_tokens };
     }
     case "custom": {
       if (!cfg.custom) throw new Error("Custom embedding provider is not configured");
-      const out = await callCustom("Custom embed", cfg.custom, { texts, model, key, purpose, dimensions: dims ?? null });
-      return checkVectors("Custom embed", out, texts.length);
+      const out = await callCustom("Custom embed", cfg.custom, { texts, model, purpose, dimensions: dims ?? null }, cfg.keyRef);
+      return { vectors: checkVectors("Custom embed", out, texts.length) };
     }
     default:
       throw new Error(`Unknown embedding provider: ${cfg.provider}`);
@@ -128,11 +142,31 @@ export async function embed(texts: string[], purpose: EmbedPurpose = "document",
 async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings | null): Promise<EmbedOutput> {
   const cfg = s?.embedding;
   if (cfg && cfg.provider !== "auto") {
+    if (cfg.provider !== "hash") await assertWithinSpendCap();
     const vectors: number[][] = [];
-    for (let i = 0; i < texts.length; i += BATCH) vectors.push(...(await embedBatch(cfg, texts.slice(i, i + BATCH), purpose)));
+    let reported = 0;
+    let allReported = true;
+    for (let i = 0; i < texts.length; i += BATCH) {
+      const batch = await embedBatch(cfg, texts.slice(i, i + BATCH), purpose);
+      vectors.push(...batch.vectors);
+      if (batch.reportedTokens === undefined) allReported = false;
+      else reported += batch.reportedTokens;
+    }
+    if (cfg.provider !== "hash") {
+      // Provider-reported tokens when every batch reported them; otherwise a
+      // chars/4 estimate so the call still shows up in usage.
+      await recordProviderUsage("embedding", cfg.provider, cfg.model ?? "",
+        allReported && reported > 0 ? reported : estimateInputTokens(texts));
+    }
     return { vectors, provider: cfg.provider, model: cfg.model ?? "" };
   }
   const legacy = await resolveEmbedProvider(s).catch(() => null);
+  if (legacy?.provider?.embeddingModel) await assertWithinSpendCap();
   const res = await embedTexts(legacy?.provider ?? null, legacy?.apiKey ?? "", texts);
-  return { vectors: res.map((r) => r.embedding), provider: res[0]?.provider ?? "hash", model: res[0]?.model ?? "hash" };
+  const provider = res[0]?.provider ?? "hash";
+  const model = res[0]?.model ?? "hash";
+  if (provider !== "hash") {
+    await recordProviderUsage("embedding", provider, model, estimateInputTokens(texts));
+  }
+  return { vectors: res.map((r) => r.embedding), provider, model };
 }

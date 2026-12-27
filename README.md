@@ -80,26 +80,33 @@ they are skipped.
 | Memory | global/project/conversation scopes, semantic recall, automatic fact extraction, rolling summary of long chats |
 | Skills | SKILL.md load/create |
 | MCP | client for remote Streamable-HTTP/SSE servers (token from the vault, tool refresh, enable/disable); server toolboxes exposing chosen tools to external clients with bearer tokens |
-| Tools | web_search (configurable provider), web_fetch (SSRF-safe), file_*, kb_search, memory_*, skill_*, code_run (JavaScript in QuickJS on the server, **Python via Pyodide in the browser**), image_generate, http_request with domain-bound secrets, subagent, todo, ask_user, a2a_call, mcp_call |
+| Tools | web_search (configurable provider), web_fetch (SSRF-safe), file_*, kb_search, memory_*, skill_*, code_run (JavaScript in QuickJS and **Python via Pyodide, both on the server** by default; Python falls back to an open browser tab when server Pyodide is unavailable, or always with `CODE_RUN_PYTHON=browser`), image_generate, http_request with domain-bound secrets, subagent, todo, ask_user, a2a_call, mcp_call |
 | Console | agents (model, system prompt, tool allow-list), task queue (dependencies/priority/concurrency), inbox for approvals and agent questions, remote A2A agents |
 | Group chats | several agents in one room: round-robin, moderator-picks-next, or debate with conclusion; `@Name` to address one agent; streamed |
 | Providers | chat: OpenAI-compatible / Anthropic / Gemini; search: DuckDuckGo, SearXNG, Tavily, Serper, Google CSE, Exa, Jina; embedding: OpenAI-compatible, Gemini, Cohere, Voyage, Jina; rerank: Jina, Cohere, Voyage, TEI cross-encoder; image: OpenAI-compatible — and **custom HTTP templates** for search, embedding, rerank and image |
 | UI | installable PWA |
 | Schedules | once (ISO) / interval (`30m`) / daily (`HH:MM`) / weekly (`DOW HH:MM`, 0 = Sunday) / standard 5-field cron; IANA time zones + DST; exactly-once claiming |
-| Usage | tokens/cost by date/model/conversation/project/kind (cost from per-provider `pricing`); daily/monthly caps enforced before every LLM call |
+| Usage | tokens/cost by date/model/conversation/project/kind (cost from per-provider pricing, USD per 1M tokens, set in the Settings provider editor; empty/0 = unpriced); daily/monthly caps enforced before every LLM call |
 | Vault | AES-256-GCM, every secret bound to ≥ 1 domain, injected server-side and redacted from responses |
-| Backup | one-click full backup/restore (settings, conversations, files+versions, KB, memory, Skills, MCP, schedules, secrets) |
+| Backup | one-click full backup/restore (settings, conversations, files+versions **including file bodies**, KB, memory, Skills, MCP, schedules, secrets); latest 10 kept |
 
 ---
 
 ## Backup / restore
 
-- **Backup:** Management panel → “Back up now”. The whole DB is serialized to
-  a JSON object on Neon Object Storage (`backups/orbitmind-<ts>.json`).
+- **Backup:** Management panel → “Back up now”. The whole DB **and the
+  bodies of workspace files and their versions** are serialized to a JSON
+  object on Neon Object Storage (`backups/orbitmind-<ts>.json`, backup
+  format v3), so a restore also brings back file contents, not just file
+  records. Only the **latest 10 backups are kept**; older ones are pruned
+  automatically (this is a fixed retention, not an environment setting).
 - **Restore:** Management panel → “Restore” on a listed backup. **This
   overwrites current data.** A safety backup of the current state is taken
   automatically first. Vault secrets only decrypt with the same
   `ENCRYPTION_KEY` that created them.
+
+Resolved approval/question records are likewise kept for **30 days** and
+then pruned automatically (fixed retention, not configurable).
 
 ## Upgrade
 

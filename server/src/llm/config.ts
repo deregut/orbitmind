@@ -1,7 +1,7 @@
 import type { ModelProviderConfig, Settings } from "@orbitmind/shared";
 import { getDb } from "../db/client";
 import { settingsTable } from "../db/schema";
-import { resolveSecretInternal } from "../vault";
+import { hostOfTarget, resolveSecret } from "../vault";
 
 /**
  * Unified model-provider configuration loader.
@@ -32,7 +32,10 @@ export async function resolveProvider(providerId: string, settings?: Settings | 
   if (!providerId) return null;
   const provider = (await loadProviders(settings)).find((p) => p.id === providerId);
   if (!provider) return null;
-  const apiKey = provider.keyRef ? await resolveSecretInternal(provider.keyRef) : "";
+  // Domain-bound: the key is only decrypted for the provider's effective
+  // endpoint host (its baseUrl, or the provider-type default below).
+  const host = hostOfTarget(providerTargetUrl(provider));
+  const apiKey = provider.keyRef && host ? (await resolveSecret(provider.keyRef, host)) ?? "" : "";
   return { provider, apiKey };
 }
 
@@ -43,6 +46,19 @@ export function providerApiType(p: Pick<ModelProviderConfig, "type" | "baseUrl" 
   if (hint.includes("anthropic") || hint.includes("claude")) return "anthropic";
   if (hint.includes("generativelanguage") || hint.includes("gemini")) return "gemini";
   return "openai";
+}
+
+/** Default endpoint per API type, matching the adapters' own fallbacks. */
+export const PROVIDER_DEFAULT_BASE: Record<"openai" | "anthropic" | "gemini", string> = {
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com/v1beta",
+};
+
+/** The URL requests for this provider actually go to: its configured
+ *  baseUrl, else the default for its API type. Vault keys bind to this. */
+export function providerTargetUrl(p: Pick<ModelProviderConfig, "type" | "baseUrl" | "id">): string {
+  return p.baseUrl?.trim() || PROVIDER_DEFAULT_BASE[providerApiType(p)];
 }
 
 /** The provider's default model: first of its list, else the legacy field. */

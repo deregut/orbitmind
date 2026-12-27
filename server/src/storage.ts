@@ -151,9 +151,35 @@ export async function headObject(key: string): Promise<boolean> {
   return true;
 }
 
-/** Keys under a prefix (ListObjectsV2, all pages, at most `max`). */
+/** Keys under a prefix (ListObjectsV2, all pages, at most `max`).
+ *  Without S3 the same listing is walked from .orbitmind-objects, so
+ *  callers (e.g. backup pruning) behave identically on a workspace volume. */
 export async function listObjects(prefix: string, max = 10_000): Promise<string[]> {
-  if (!hasObjectStorage()) return [];
+  if (!hasObjectStorage()) {
+    const segments = prefix.split("/").filter((seg) => seg !== "");
+    if (segments.some((seg) => seg === "." || seg === "..") || /[\x00-\x1f\\]/.test(prefix)) {
+      throw new Error("Invalid object key prefix");
+    }
+    const root = process.env.WORKSPACE_ROOT ?? "/workspace";
+    const base = nodePath.join(nodePath.resolve(root), LOCAL_OBJECTS_DIR, ...segments);
+    const keys: string[] = [];
+    async function walk(dir: string, rel: string): Promise<void> {
+      let entries;
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return; // prefix directory does not exist yet
+      }
+      for (const e of entries) {
+        if (keys.length >= max) return;
+        const childRel = rel ? `${rel}/${e.name}` : e.name;
+        if (e.isDirectory()) await walk(nodePath.join(dir, e.name), childRel);
+        else if (e.isFile()) keys.push(childRel);
+      }
+    }
+    await walk(base, segments.join("/"));
+    return keys.sort().slice(0, max);
+  }
   const cfg = getStorageConfig();
   const client = newAwsClient();
   const keys: string[] = [];

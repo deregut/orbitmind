@@ -6,7 +6,7 @@ import { embed } from "./providers/embedding";
 import { loadSettings } from "./llm/config";
 import { tokenizeBigrams, hybridSearch } from "./db/hybrid";
 import { effectiveRerank, rerankDocuments } from "./llm/rerank";
-import type { ModelProviderConfig, Settings, KBSearchResult } from "@orbitmind/shared";
+import type { ModelProviderConfig, Settings, KBSearchResult, KBConfig } from "@orbitmind/shared";
 
 /**
  * Knowledge-base ingestion pipeline:
@@ -149,21 +149,59 @@ export async function reembedAll(onProgress?: (done: number, total: number) => v
 }
 
 
+export interface EffectiveKbConfig {
+  enabled: boolean;
+  /** Include global (project-less) chunks. False = project chunks only. */
+  includeGlobal: boolean;
+  topK: number;
+}
+
 /**
- * Hybrid search over the knowledge base (global + the project's own), with
- * optional reranking. Used by the kb_search tool and by automatic retrieval.
+ * Resolve KB behaviour: a project's own kbConfig overrides the global
+ * Settings → Knowledge base values field by field (enabled, global, topK).
+ * `global: false` means project-only search: global chunks are excluded.
+ */
+export function effectiveKbConfig(
+  settingsKb: Partial<KBConfig> | null | undefined,
+  projectKb: Partial<KBConfig> | null | undefined,
+  requestedTopK: number,
+): EffectiveKbConfig {
+  const topK = projectKb?.topK && projectKb.topK > 0 ? projectKb.topK : requestedTopK;
+  return {
+    enabled: projectKb?.enabled ?? settingsKb?.enabled ?? true,
+    includeGlobal: projectKb?.global ?? settingsKb?.global ?? true,
+    topK: Math.max(1, Math.min(Math.floor(topK) || 6, 50)),
+  };
+}
+
+export interface SearchKnowledgeOptions {
+  /** The current project's kbConfig, when searching inside a project. */
+  projectKbConfig?: Partial<KBConfig> | null;
+}
+
+/**
+ * Hybrid search over the knowledge base (global + the project's own, or
+ * project-only when kb.global is false), with optional reranking. Used by
+ * the kb_search tool and by automatic retrieval.
  */
 export async function searchKnowledge(
   query: string,
   projectId: string | null,
   topK: number,
   settings: Settings | null,
+  opts: SearchKnowledgeOptions = {},
 ): Promise<Array<KBSearchResult & { filename: string }>> {
+  const eff = effectiveKbConfig(settings?.kb, opts.projectKbConfig, topK);
+  if (!eff.enabled) return [];
+  // Project-only search outside a project has nothing it may return.
+  if (!eff.includeGlobal && !projectId) return [];
   // Nothing to search: skip the embedding (and rerank) round-trips.
   const any = (await runRaw(
-    projectId
-      ? `SELECT 1 FROM kb_chunks WHERE project_id IS NULL OR project_id = $1 LIMIT 1`
-      : `SELECT 1 FROM kb_chunks WHERE project_id IS NULL LIMIT 1`,
+    !eff.includeGlobal
+      ? `SELECT 1 FROM kb_chunks WHERE project_id = $1 LIMIT 1`
+      : projectId
+        ? `SELECT 1 FROM kb_chunks WHERE project_id IS NULL OR project_id = $1 LIMIT 1`
+        : `SELECT 1 FROM kb_chunks WHERE project_id IS NULL LIMIT 1`,
     projectId ? [projectId] : [],
   )) as unknown[];
   if (!any.length) return [];
@@ -172,7 +210,28 @@ export async function searchKnowledge(
     return { vectors: [] as number[][] };
   });
   const rerank = effectiveRerank(settings);
-  const res = await hybridSearch({ query, embedding: q.vectors[0] ?? [], bigrams: tokenizeBigrams(query), projectId, topK: rerank ? topK * 3 : topK });
+  const want = rerank ? eff.topK * 3 : eff.topK;
+  let res = await hybridSearch({ query, embedding: q.vectors[0] ?? [], bigrams: tokenizeBigrams(query), projectId, topK: want });
+  if (!eff.includeGlobal) {
+    // hybridSearch always mixes global + project chunks, so over-fetch and
+    // drop the global ones (project_id IS NULL) here. Repeat with a larger
+    // window until enough project chunks survive or candidates run out.
+    let fetchK = want;
+    for (;;) {
+      const ids = res.map((r) => r.chunkId);
+      const owners = ids.length
+        ? await getDb().select({ id: kbChunks.id, projectId: kbChunks.projectId }).from(kbChunks).where(inArray(kbChunks.id, ids))
+        : [];
+      const projectOf = new Map(owners.map((o) => [o.id, o.projectId]));
+      const filtered = res.filter((r) => projectOf.get(r.chunkId) === projectId);
+      if (filtered.length >= want || res.length < fetchK || fetchK >= 50) {
+        res = filtered.slice(0, want);
+        break;
+      }
+      fetchK = Math.min(50, Math.max(fetchK * 2, fetchK + 1));
+      res = await hybridSearch({ query, embedding: q.vectors[0] ?? [], bigrams: tokenizeBigrams(query), projectId, topK: fetchK });
+    }
+  }
   let ranked = res;
   if (rerank && res.length) {
     try {
@@ -182,7 +241,7 @@ export async function searchKnowledge(
       console.warn("[kb] rerank failed, using RRF order:", (e as Error).message);
     }
   }
-  ranked = ranked.slice(0, topK);
+  ranked = ranked.slice(0, eff.topK);
   const ids = [...new Set(ranked.map((r) => r.documentId))];
   const names = new Map<string, string>();
   if (ids.length) {

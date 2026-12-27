@@ -1,5 +1,6 @@
 import type { ImageConfig } from "@orbitmind/shared";
-import { callCustom, keyFor, providerFetch, trimSlash } from "./http";
+import { callCustom, keyFor, providerFetch, trimSlash, estimateInputTokens, recordProviderUsage } from "./http";
+import { assertWithinSpendCap } from "../usage";
 import { getDb } from "../db/client";
 import { files as filesTable } from "../db/schema";
 import { writeBytes, toRel } from "../tools/files";
@@ -47,11 +48,12 @@ export async function generateImage(
   if (!cfg || cfg.provider === "none") {
     throw new Error("No image provider is configured. Set one in Settings → Image generation.");
   }
-  const key = await keyFor(cfg.keyRef);
+  await assertWithinSpendCap();
   const size = opts.size || cfg.size || "1024x1024";
   let raw: unknown;
   if (cfg.provider === "openai") {
     const base = cfg.baseUrl ? trimSlash(cfg.baseUrl) : "https://api.openai.com/v1";
+    const key = await keyFor(cfg.keyRef, base);
     const j = (await providerFetch("Image generation", `${base}/images/generations`, {
       method: "POST",
       headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
@@ -61,12 +63,15 @@ export async function generateImage(
     raw = j.data?.[0]?.b64_json ?? j.data?.[0]?.url;
   } else if (cfg.provider === "custom") {
     if (!cfg.custom) throw new Error("Custom image provider is not configured");
-    raw = await callCustom("Custom image", cfg.custom, { prompt, size, model: cfg.model ?? "", key });
+    raw = await callCustom("Custom image", cfg.custom, { prompt, size, model: cfg.model ?? "" }, cfg.keyRef);
     if (Array.isArray(raw)) raw = raw[0];
   } else {
     throw new Error(`Unknown image provider: ${cfg.provider}`);
   }
 
+  // No token counts from image providers: record the prompt-size estimate
+  // (chars/4) as input tokens so the call is visible in usage.
+  await recordProviderUsage("image", cfg.provider, cfg.model ?? "", estimateInputTokens([prompt]));
   const bytes = await bytesFromResult(raw);
   const mime = sniffMime(bytes);
   const ext = mime.split("/")[1]!.replace("jpeg", "jpg");

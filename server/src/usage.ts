@@ -1,6 +1,6 @@
 import { getDb } from "./db/client";
 import { usageRecords, settingsTable } from "./db/schema";
-import { eq, and, gte, lte } from "drizzle-orm";
+import { and, gte, lte, sql } from "drizzle-orm";
 import type { ModelProviderConfig } from "@orbitmind/shared";
 
 /**
@@ -47,8 +47,11 @@ export async function recordUsage(rec: {
   inputTokens: number;
   outputTokens: number;
   cost: number;
+  /** Record even an all-zero row (an audit trail entry for a call that
+   *  reported no usage). Default: all-zero rows are skipped as noise. */
+  force?: boolean;
 }): Promise<void> {
-  if (rec.inputTokens === 0 && rec.outputTokens === 0 && rec.cost === 0) return;
+  if (!rec.force && rec.inputTokens === 0 && rec.outputTokens === 0 && rec.cost === 0) return;
   await getDb().insert(usageRecords).values({
     date: rec.date,
     conversationId: rec.conversationId ?? null,
@@ -125,11 +128,16 @@ export async function checkSpendCaps(): Promise<{ exhausted: boolean; warning: b
   if (cap.daily <= 0 && cap.monthly <= 0) return { exhausted: false, warning: false };
   const today = usageDate();
   const month = today.slice(0, 7);
-  const todayRows = await db.select().from(usageRecords).where(eq(usageRecords.date, today));
-  const monthRows = await db.select().from(usageRecords)
+  // One aggregate query (this runs before every LLM call): the month total,
+  // with today's share picked out by FILTER. Cast to float8 so both drivers
+  // hand back a JS number, and coalesce the empty-month NULL to 0.
+  const [totals] = await db.select({
+    todayCost: sql<number>`coalesce(sum(${usageRecords.cost}) filter (where ${usageRecords.date} = ${today}), 0)::float8`,
+    monthCost: sql<number>`coalesce(sum(${usageRecords.cost}), 0)::float8`,
+  }).from(usageRecords)
     .where(and(gte(usageRecords.date, `${month}-01`), lte(usageRecords.date, `${month}-31`)));
-  const todayCost = todayRows.reduce((s, r) => s + r.cost, 0);
-  const monthCost = monthRows.reduce((s, r) => s + r.cost, 0);
+  const todayCost = Number(totals?.todayCost ?? 0);
+  const monthCost = Number(totals?.monthCost ?? 0);
   const exhausted = (cap.daily > 0 && todayCost >= cap.daily) || (cap.monthly > 0 && monthCost >= cap.monthly);
   const warningPct = cap.warningPct ?? 80;
   const dailyPct = cap.daily > 0 ? todayCost / cap.daily : 0;

@@ -55,6 +55,29 @@ export interface MemoryHit {
   score: number;
 }
 
+export interface MemoryScopeRow {
+  scope: string;
+  projectId?: string | null;
+  conversationId?: string | null;
+}
+
+/**
+ * Visibility rule shared by recall and by memory_update/memory_delete:
+ * global memories are visible everywhere; project memories only inside that
+ * project; conversation memories only inside that conversation. Anything
+ * else (including unknown scopes) is not visible, so a chat in one project
+ * can never read, edit or delete another project's memories by id.
+ */
+export function memoryVisibleTo(
+  mem: MemoryScopeRow,
+  ctx: { projectId?: string | null; conversationId?: string | null },
+): boolean {
+  if (mem.scope === "global") return true;
+  if (mem.scope === "project") return !!ctx.projectId && mem.projectId === ctx.projectId;
+  if (mem.scope === "conversation") return !!ctx.conversationId && mem.conversationId === ctx.conversationId;
+  return false;
+}
+
 /** Entries visible from this context: global + this project + this conversation. */
 export async function searchMemories(query: string, ctx: { projectId?: string | null; conversationId?: string | null }, limit = 6): Promise<MemoryHit[]> {
   const params: unknown[] = [];

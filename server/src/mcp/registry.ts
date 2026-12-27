@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/client";
 import { mcpConnections } from "../db/schema";
-import { resolveSecretInternal } from "../vault";
+import { hostOfTarget, resolveSecret } from "../vault";
 import { createMCPClient, type MCPClient } from "./client";
 import type { MCPConnection } from "@orbitmind/shared";
 
@@ -21,11 +21,16 @@ export function rowToConnection(row: Row): MCPConnection {
 }
 
 /** Build a client for a stored connection. The OAuth/bearer token is read
- *  from the vault by name (`oauth.accessTokenRef`), never from env. */
+ *  from the vault by name (`oauth.accessTokenRef`), never from env, and only
+ *  when the connection URL's host is on the secret's allowedDomains. */
 export async function clientForRow(row: Row): Promise<MCPClient> {
   const conn = rowToConnection(row);
   const ref = conn.oauth?.accessTokenRef;
-  const accessToken = conn.oauth?.enabled && ref ? await resolveSecretInternal(ref) : undefined;
+  // Domain-bound: the token is only decrypted for this server's own host.
+  const host = hostOfTarget(conn.url);
+  const accessToken = conn.oauth?.enabled && ref && host
+    ? (await resolveSecret(ref, host)) ?? undefined
+    : undefined;
   return createMCPClient(conn, { accessToken: accessToken || undefined });
 }
 

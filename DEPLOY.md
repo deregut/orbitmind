@@ -78,5 +78,11 @@ Import the repo; no settings to change. `/api/*` runs in
   from another tab, and cancelling a running task work in the Docker /
   Node deployment, where one process owns the run. Long or unattended agent
   tasks belong there.
-- A task still marked running after `STALE_TASK_MINUTES` (default 360) is
-  recorded as interrupted.
+- A task still marked running whose heartbeat is older than
+  `STALE_TASK_MINUTES` (default 5; tasks heartbeat every 30 s) is recorded
+  as interrupted.
+- Behind a reverse proxy (the usual Docker/VPS setup), set
+  `TRUST_PROXY=true` only if that proxy sets and strips client-supplied
+  `X-Forwarded-For` / `X-Real-IP` headers; the login throttle then buckets
+  by the real client IP. Directly exposed, leave it unset. See
+  `.env.example` for every optional variable.

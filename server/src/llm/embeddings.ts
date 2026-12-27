@@ -1,4 +1,5 @@
 import type { ModelProviderConfig } from "@orbitmind/shared";
+import { providerTargetUrl } from "./config";
 
 /**
  * Multi-provider embedding support.
@@ -43,7 +44,8 @@ export async function embedTexts(
     }));
   }
   const model = provider.embeddingModel;
-  const base = provider.baseUrl ?? "";
+  // Same effective endpoint the vault key was bound to in resolveProvider.
+  const base = providerTargetUrl(provider).replace(/\/+$/, "");
 
   if (provider.id === "gemini") {
     const out: EmbeddingResult[] = [];

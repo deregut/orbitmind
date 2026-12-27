@@ -8,10 +8,10 @@ import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import path from "node:path";
 import { z } from "zod";
-import { and, desc, eq, gte, isNull } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, notLike } from "drizzle-orm";
 import { authMiddleware, authRoutes } from "./auth";
 import { getEnvConfig } from "./config";
-import { getDb } from "./db/client";
+import { getDb, withTransaction } from "./db/client";
 import * as schema from "./db/schema";
 import { createBackup, restoreBackup, listBackups } from "./backup";
 import { createA2AServer } from "./a2a-server";
@@ -25,7 +25,7 @@ import { restoreSnapshot } from "./tools/files";
 import { ingestDocument, deleteDocument, reembedAll } from "./kb";
 import { answerApproval, requestApproval, respondInteraction } from "./approvals";
 import { hashToken } from "./auth";
-import { postGroupMessage } from "./groupchat";
+import { postGroupMessage, deleteGroupChat } from "./groupchat";
 import { fetchAgentCard } from "./a2a";
 import { searchWeb } from "./providers/search";
 import { embed } from "./providers/embedding";
@@ -137,6 +137,65 @@ async function storeTokenFor(prefix: string, name: string, url: string, token: s
   const ref = `${prefix}-${name.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "") || "token"}`;
   await createSecret(ref, token, [host]);
   return ref;
+}
+
+/**
+ * Every vault reference a settings object holds: provider keys, the four
+ * service keys, and the legacy KB reranker key. Used to find secrets that
+ * a settings save orphaned (provider/service removed).
+ */
+export function collectSettingsKeyRefs(settings: unknown): Set<string> {
+  const refs = new Set<string>();
+  if (!settings || typeof settings !== "object") return refs;
+  const s = settings as Record<string, unknown>;
+  const add = (v: unknown) => { if (typeof v === "string" && v.trim()) refs.add(v.trim()); };
+  if (Array.isArray(s.models)) {
+    for (const p of s.models) if (p && typeof p === "object") add((p as Record<string, unknown>).keyRef);
+  }
+  for (const kind of ["search", "embedding", "rerank", "image"]) {
+    const svc = s[kind];
+    if (svc && typeof svc === "object") add((svc as Record<string, unknown>).keyRef);
+  }
+  const kb = s.kb;
+  if (kb && typeof kb === "object") add((kb as Record<string, unknown>).rerankerKeyRef);
+  return refs;
+}
+
+/**
+ * Settings-owned secrets (the `provider-*` / `svc-*` refs this module
+ * creates) that the old settings referenced and the new ones no longer do.
+ * Conservative on purpose: a hand-named vault secret referenced from
+ * settings is never auto-deleted, and nothing outside the old settings is
+ * considered.
+ */
+export function orphanedSettingsKeyRefs(oldSettings: unknown, newSettings: unknown): string[] {
+  const next = collectSettingsKeyRefs(newSettings);
+  return [...collectSettingsKeyRefs(oldSettings)]
+    .filter((ref) => /^(provider|svc)-/.test(ref) && !next.has(ref))
+    .sort();
+}
+
+/**
+ * An agent's tool whitelist (agents.tools): empty/absent means every tool.
+ * Mirrors agent.ts — builtins must be listed by name; MCP tools (the
+ * exposed `mcp_<server>_<tool>` names and the builtin `mcp_call` gateway)
+ * are allowed when listed by name or when "mcp" is listed.
+ */
+export function toolAllowedForAgent(tools: unknown, tool: string): boolean {
+  const allowed = Array.isArray(tools) ? tools.filter((t): t is string => typeof t === "string" && !!t) : [];
+  if (!allowed.length) return true;
+  if (allowed.includes(tool)) return true;
+  return (tool === "mcp_call" || tool.startsWith("mcp_")) && allowed.includes("mcp");
+}
+
+/** ?limit=&offset= for list endpoints: default 200, limit capped at 500. */
+export function parsePageParams(limitRaw?: string, offsetRaw?: string): { limit: number; offset: number } {
+  const limit = Number(limitRaw);
+  const offset = Number(offsetRaw);
+  return {
+    limit: Number.isFinite(limit) && limit > 0 ? Math.min(500, Math.floor(limit)) : 200,
+    offset: Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0,
+  };
 }
 
 const CustomHttp = z.object({
@@ -354,7 +413,23 @@ export function createApp() {
     if (patch.permissionMode && !patch.permission) delete next.permission;
     if (patch.agent) next.agent = { ...((current.agent as object) ?? {}), ...patch.agent };
     await db.update(schema.settingsTable).set({ data: next, updatedAt: new Date() }).where(eq(schema.settingsTable.id, "singleton"));
-    await db.insert(schema.auditLogs).values({ action: "settings.update", detail: { keys: Object.keys(patch) } });
+    // A provider/service removed in this save leaves its vault secret
+    // behind; delete the settings-owned refs nothing references any more.
+    // Best-effort: the save already succeeded, so a cleanup failure only
+    // warns (the secret stays unreferenced, never usable from settings).
+    const orphaned = orphanedSettingsKeyRefs(current, next);
+    if (orphaned.length) {
+      try {
+        const byName = new Map((await listSecrets()).map((s) => [s.name, s.id]));
+        for (const ref of orphaned) {
+          const secretId = byName.get(ref);
+          if (secretId) await deleteSecret(secretId);
+        }
+      } catch (e) {
+        console.warn("[settings] orphaned secret cleanup failed:", (e as Error).message);
+      }
+    }
+    await db.insert(schema.auditLogs).values({ action: "settings.update", detail: { keys: Object.keys(patch), ...(orphaned.length ? { removedKeyRefs: orphaned } : {}) } });
     return c.json({ ok: true });
   });
 
@@ -386,9 +461,21 @@ export function createApp() {
     return json(c, row);
   });
   app.delete("/api/projects/:id", async (c) => {
+    const id = idParam(c);
     // Its files and folder go with it (locally and in object storage).
-    await purgeProjectFiles(idParam(c));
-    await getDb().delete(schema.projects).where(eq(schema.projects.id, idParam(c)));
+    await purgeProjectFiles(id);
+    // And everything scoped to it: conversations (messages cascade via
+    // FK), knowledge-base documents/chunks (chunks also cascade from
+    // their document, but delete by project too so no chunk outlives the
+    // project), and project memories. None of these have an FK to
+    // projects, so without this they would linger as orphans.
+    await withTransaction(async (db) => {
+      await db.delete(schema.conversations).where(eq(schema.conversations.projectId, id));
+      await db.delete(schema.kbChunks).where(eq(schema.kbChunks.projectId, id));
+      await db.delete(schema.kbDocuments).where(eq(schema.kbDocuments.projectId, id));
+      await db.delete(schema.memories).where(and(eq(schema.memories.scope, "project"), eq(schema.memories.projectId, id)));
+      await db.delete(schema.projects).where(eq(schema.projects.id, id));
+    });
     return c.json({ ok: true });
   });
 
@@ -397,12 +484,19 @@ export function createApp() {
     // The list only needs a few columns; the rolling summary and policies
     // can be large and are loaded with the conversation itself.
     const t = schema.conversations;
+    // ?limit= (default 200, max 500) and ?offset= page through the list.
+    const { limit, offset } = parsePageParams(c.req.query("limit"), c.req.query("offset"));
     const rows = await getDb().select({
       id: t.id, title: t.title, model: t.model, projectId: t.projectId, agentId: t.agentId,
       permissionMode: t.permissionMode, activeLeafId: t.activeLeafId, archived: t.archived, updatedAt: t.updatedAt, createdAt: t.createdAt,
-    }).from(t).orderBy(desc(t.updatedAt));
-    // Group-chat backing and subagent conversations are internal.
-    return json(c, rows.filter((r) => !r.title.startsWith("group:") && !r.title.startsWith("Subagent: ")));
+    }).from(t)
+      // Group-chat backing and subagent conversations are internal;
+      // filtered in SQL so they don't eat into the page.
+      .where(and(notLike(t.title, "group:%"), notLike(t.title, "Subagent: %")))
+      .orderBy(desc(t.updatedAt))
+      .limit(limit)
+      .offset(offset);
+    return json(c, rows);
   });
   app.get("/api/conversations/:id", async (c) => {
     const [row] = await getDb().select().from(schema.conversations).where(eq(schema.conversations.id, idParam(c)));
@@ -988,7 +1082,8 @@ export function createApp() {
     return json(c, row);
   });
   app.delete("/api/group-chats/:id", async (c) => {
-    await getDb().delete(schema.groupChats).where(eq(schema.groupChats.id, idParam(c)));
+    // Also removes the agents' hidden backing conversations (groupchat.ts).
+    await deleteGroupChat(idParam(c));
     return c.json({ ok: true });
   });
   app.get("/api/group-chats/:id/messages", async (c) =>
@@ -1069,10 +1164,14 @@ export function createApp() {
     }));
     const settings = await loadSettings();
     const saved = settings?.models.find((p) => p.id && p.id === b.id);
-    const key = b.apiKey?.trim() || (saved?.keyRef ? await keyFor(saved.keyRef) : "");
     const type = providerApiType({ id: b.id ?? "", baseUrl: b.baseUrl });
     const defaults = { openai: "https://api.openai.com/v1", anthropic: "https://api.anthropic.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta" };
     const base = (b.baseUrl || defaults[type]).replace(/\/+$/, "");
+    // A key typed for this request may go to the base URL typed with it.
+    // The saved key is only released when the requested base URL's host is
+    // on the secret's domain allowlist (keyFor returns "" on mismatch), so
+    // pointing a saved provider at another host never leaks its key there.
+    const key = b.apiKey?.trim() || (saved?.keyRef ? await keyFor(saved.keyRef, base) : "");
     try {
       let ids: string[];
       if (type === "anthropic") {
@@ -1306,43 +1405,78 @@ export function createApp() {
     const db = getDb();
     const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, b.conversationId));
     if (!conv) throw new HttpError(404, "Conversation not found");
+    // Same single-run guard as the streaming endpoint: one run per
+    // conversation, on any instance. A direct tool call is refused while
+    // a run is in progress too — it would race the run's own tool calls
+    // and message writes on the same conversation.
+    if (getRun(b.conversationId) || await remoteRunning(b.conversationId)) {
+      throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
+    }
 
     if (b.tool) {
+      // The agent layer counts here exactly as in an agent turn: the
+      // agent named in the request, else the conversation's agent, adds
+      // its permission mode and its tool whitelist.
+      const agentId = b.agentId ?? conv.agentId ?? undefined;
+      const [agent] = agentId ? await db.select().from(schema.agents).where(eq(schema.agents.id, agentId)) : [];
+      if (agentId && !agent) throw new HttpError(404, "Agent not found");
+      if (agent && !agent.enabled) throw new HttpError(403, "Agent is disabled");
+      if (agent && !toolAllowedForAgent(agent.tools, b.tool)) {
+        throw new HttpError(403, `Tool "${b.tool}" is not in agent "${agent.name}"'s allowed tools.`);
+      }
       const [project] = conv.projectId ? await db.select().from(schema.projects).where(eq(schema.projects.id, conv.projectId)) : [];
       const settings = await loadSettings();
       const ctx: ToolContext = {
         policy: policyFor(
           { permission: conv.permission, mode: Object.keys((conv.permission as object) ?? {}).length ? null : conv.permissionMode },
+          agent ? { mode: agent.permissionMode } : null,
           project ? { permission: project.permission, mode: project.defaultPermissionMode } : null,
           settings ? { permission: settings.permission, mode: settings.permissionMode } : null,
         ),
         projectId: conv.projectId,
         conversationId: conv.id,
+        agentId: agent?.id ?? null,
         emitApproval: async (toolName, input) =>
-          (await requestApproval({ toolName, input, conversationId: conv.id, timeoutMs: 5 * 60_000, signal: c.req.raw.signal })) === "approved",
+          (await requestApproval({ toolName, input, conversationId: conv.id, agentId: agent?.id ?? null, timeoutMs: 5 * 60_000, signal: c.req.raw.signal })) === "approved",
       };
       return json(c, await runTool(b.tool, b.input ?? {}, ctx));
     }
 
     const { runAgentTurn } = await import("./agent");
-    try {
-      const result = await runAgentTurn({
-        conversationId: b.conversationId,
-        userInput: b.regenerate ? undefined : b.prompt,
-        parentId: b.parentId,
-        regenerate: b.regenerate,
-        agentId: b.agentId,
-        model: b.model,
-        providerId: b.providerId,
-        maxSteps: b.maxSteps,
-        kind: "chat",
-        signal: c.req.raw.signal,
-      });
-      return json(c, result);
-    } catch (e) {
+    // Claim the conversation through startRun (the streaming endpoint's
+    // mechanism) so this run is visible, stoppable and exclusive across
+    // instances, then wait for it here and answer with its result.
+    let result: Awaited<ReturnType<typeof runAgentTurn>> | undefined;
+    let failure: Error | undefined;
+    const run = await startRun(b.conversationId, async (signal, emit) => {
+      try {
+        result = await runAgentTurn({
+          conversationId: b.conversationId,
+          userInput: b.regenerate ? undefined : b.prompt,
+          parentId: b.parentId,
+          regenerate: b.regenerate,
+          agentId: b.agentId,
+          model: b.model,
+          providerId: b.providerId,
+          maxSteps: b.maxSteps,
+          kind: "chat",
+          // Stop endpoint or client disconnect, whichever comes first
+          // (disconnect aborted this endpoint before startRun too).
+          signal: AbortSignal.any([signal, c.req.raw.signal]),
+          onEvent: emit,
+        });
+      } catch (e) {
+        failure = e as Error;
+        throw e;
+      }
+    });
+    if (!run) throw new HttpError(409, "This conversation is already running.");
+    await run.done;
+    if (failure) {
       // Model/provider/config errors are actionable for the owner.
-      return c.json({ error: (e as Error).message }, 502);
+      return c.json({ error: failure.message }, 502);
     }
+    return json(c, result);
   });
 
   // ---------- static frontend (single-container mode) ----------
