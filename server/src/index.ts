@@ -5,7 +5,9 @@ import { runMigrations } from "./db/migrate";
 import { closeDb } from "./db/client";
 import { schedulerTick, drainTasks } from "./scheduler";
 
-const PORT = Number(process.env.PORT ?? 3000);
+// PORT is what most platforms inject; SERVER_PORT is what game-style panels
+// (Pterodactyl, Pelican) give a single-port server. Default 3000.
+const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 
 async function main() {
   console.log("[orbitmind] booting…");

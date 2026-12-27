@@ -31,7 +31,7 @@ docker compose up -d          # prebuilt image ghcr.io/dogbro2/orbitmind:latest
 docker compose up --build -d  # or build locally
 ```
 
-Compose reads `.env` from the root. Port 3000. A platform that takes an image
+Compose reads `.env` from the root. The port is 3000 unless you set `PORT` (for example `PORT=8080` in `.env`); panels that hand out one port as `SERVER_PORT` (Pterodactyl, Pelican) work without changes. A platform that takes an image
 instead of a repo can use `ghcr.io/dogbro2/orbitmind:latest` directly.
 
 ## Cloudflare Workers — `wrangler.toml`

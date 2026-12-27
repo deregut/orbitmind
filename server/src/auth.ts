@@ -147,11 +147,20 @@ function recordFailure(key: string): void {
   if (failures.size > 10_000) failures.clear();
 }
 
+function isHttps(c: Context): boolean {
+  const fwd = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  if (fwd) return fwd === "https";
+  if (c.req.header("cf-visitor")?.includes('"https"')) return true;
+  return new URL(c.req.url).protocol === "https:";
+}
+
 function setSessionCookie(c: Context, token: string): void {
   setCookie(c, SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: "Lax",
-    secure: getEnvConfig().isProduction,
+    // Secure only when the browser is actually on HTTPS. A Secure cookie sent
+    // over plain http://<server-ip>:3000 is dropped, and login would loop.
+    secure: isHttps(c),
     path: "/",
     maxAge: SESSION_TTL_SEC,
   });

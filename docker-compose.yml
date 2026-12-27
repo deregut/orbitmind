@@ -12,10 +12,10 @@ services:
     # Single container, single port. Everything (web UI + API + worker +
     # scheduler) runs in this one process.
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:${PORT:-3000}"
     environment:
       NODE_ENV: production
-      PORT: "3000"
+      PORT: ${PORT:-3000}
       # Required — the server refuses to boot without them.
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env (openssl rand -base64 32)}

@@ -41,9 +41,10 @@ COPY --from=build /app/web/dist ./web/dist
 # volume inherits this directory's ownership on first mount.
 RUN mkdir -p /workspace && chown -R node:node /workspace
 
+# Listens on $PORT (or $SERVER_PORT), default 3000.
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:3000/api/health || exit 1
+  CMD wget -qO- "http://127.0.0.1:${PORT:-${SERVER_PORT:-3000}}/api/health" || exit 1
 
 USER node
 STOPSIGNAL SIGTERM
