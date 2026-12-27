@@ -1,4 +1,5 @@
 import { type LLMAdapter, type AdapterContext, type ToolCallParam, sseData, providerError } from "./adapters";
+import { fetchWithRedirectPolicy } from "../ssrf";
 
 interface OpenAIResponseChunk {
   choices?: Array<{
@@ -58,7 +59,7 @@ export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
           }))
         : undefined;
 
-      const res = await fetch(`${base}/chat/completions`, {
+      const res = await fetchWithRedirectPolicy(`${base}/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${cfg.apiKey}` },
         body: JSON.stringify({

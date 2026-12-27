@@ -1,6 +1,7 @@
 import type { CustomHttpConfig } from "@orbitmind/shared";
 import { hostOfTarget, resolveSecret } from "../vault";
 import { recordUsage, usageDate } from "../usage";
+import { fetchWithRedirectPolicy } from "../ssrf";
 
 /**
  * Shared plumbing for owner-configured service providers (search, embedding,
@@ -51,7 +52,9 @@ export async function providerFetch(
   url: string,
   init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<unknown> {
-  const res = await fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(init.timeoutMs ?? 60_000) });
+  // Manual redirect policy: a 30x to another host must not carry the
+  // configured key headers (or bounce into the internal network).
+  const res = await fetchWithRedirectPolicy(url, { ...init, timeoutMs: init.timeoutMs ?? 60_000 });
   const text = await res.text();
   if (!res.ok) throw new Error(`${name} ${res.status}: ${text.slice(0, 400)}`);
   try {

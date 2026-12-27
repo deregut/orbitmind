@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "../lib/client";
+import { parsePrice } from "../lib/pricing";
 import { t, applyLocale, availableLocales, resolveLocale } from "../lib/i18n";
 import { Button } from "../components/ui/button";
 import { Card, CardHeader } from "../components/ui/card";
@@ -123,8 +124,8 @@ export function SettingsPage() {
           keyRef: p.keyRef || undefined,
           apiKey: p.apiKey || undefined,
           // Both rates 0/empty means unpriced: store no pricing at all.
-          pricing: p.pricing && (p.pricing.input > 0 || p.pricing.output > 0)
-            ? { input: Math.max(0, p.pricing.input || 0), output: Math.max(0, p.pricing.output || 0) }
+          pricing: p.pricing && (parsePrice(p.pricing.input) > 0 || parsePrice(p.pricing.output) > 0)
+            ? { input: parsePrice(p.pricing.input), output: parsePrice(p.pricing.output) }
             : undefined,
           models: modelsOf(p),
         })),
@@ -135,7 +136,12 @@ export function SettingsPage() {
         spendCap: s.spendCap,
         agent: s.agent ?? {},
         files: s.files,
-        locale: resolveLocale(s.locale),
+        // Preserve the stored locale verbatim: the selector displays the
+        // resolved fallback for an unknown/unshipped code, but saving
+        // must not rewrite it to that fallback (the stored value is the
+        // only record of the owner's choice until its bundle ships).
+        // Only an explicit selector change replaces it.
+        locale: s.locale,
         search: clean(s.search),
         embedding: clean(s.embedding),
         rerank: clean(s.rerank),
@@ -273,11 +279,11 @@ export function SettingsPage() {
                 </Field>
                 <Field label={t("settings.priceIn")}>
                   <Input type="number" min={0} step="any" placeholder="0" value={p.pricing?.input ?? ""}
-                    onChange={(e) => setModel(i, { pricing: { input: Math.max(0, Number(e.target.value) || 0), output: p.pricing?.output ?? 0 } })} />
+                    onChange={(e) => setModel(i, { pricing: { input: parsePrice(e.target.value), output: p.pricing?.output ?? 0 } })} />
                 </Field>
                 <Field label={t("settings.priceOut")}>
                   <Input type="number" min={0} step="any" placeholder="0" value={p.pricing?.output ?? ""}
-                    onChange={(e) => setModel(i, { pricing: { input: p.pricing?.input ?? 0, output: Math.max(0, Number(e.target.value) || 0) } })} />
+                    onChange={(e) => setModel(i, { pricing: { input: p.pricing?.input ?? 0, output: parsePrice(e.target.value) } })} />
                 </Field>
               </div>
               <p className="text-xs text-slate-500">{t("settings.pricingHint")}</p>

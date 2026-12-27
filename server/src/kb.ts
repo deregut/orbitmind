@@ -211,27 +211,13 @@ export async function searchKnowledge(
   });
   const rerank = effectiveRerank(settings);
   const want = rerank ? eff.topK * 3 : eff.topK;
-  let res = await hybridSearch({ query, embedding: q.vectors[0] ?? [], bigrams: tokenizeBigrams(query), projectId, topK: want });
-  if (!eff.includeGlobal) {
-    // hybridSearch always mixes global + project chunks, so over-fetch and
-    // drop the global ones (project_id IS NULL) here. Repeat with a larger
-    // window until enough project chunks survive or candidates run out.
-    let fetchK = want;
-    for (;;) {
-      const ids = res.map((r) => r.chunkId);
-      const owners = ids.length
-        ? await getDb().select({ id: kbChunks.id, projectId: kbChunks.projectId }).from(kbChunks).where(inArray(kbChunks.id, ids))
-        : [];
-      const projectOf = new Map(owners.map((o) => [o.id, o.projectId]));
-      const filtered = res.filter((r) => projectOf.get(r.chunkId) === projectId);
-      if (filtered.length >= want || res.length < fetchK || fetchK >= 50) {
-        res = filtered.slice(0, want);
-        break;
-      }
-      fetchK = Math.min(50, Math.max(fetchK * 2, fetchK + 1));
-      res = await hybridSearch({ query, embedding: q.vectors[0] ?? [], bigrams: tokenizeBigrams(query), projectId, topK: fetchK });
-    }
-  }
+  // global:false is filtered inside the hybrid SQL (projectOnly), not by
+  // over-fetching and dropping global rows here — that returned nothing
+  // whenever global chunks filled the candidate window.
+  const res = await hybridSearch({
+    query, embedding: q.vectors[0] ?? [], bigrams: tokenizeBigrams(query),
+    projectId, projectOnly: !eff.includeGlobal, topK: want,
+  });
   let ranked = res;
   if (rerank && res.length) {
     try {

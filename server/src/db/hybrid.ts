@@ -28,6 +28,10 @@ export interface HybridSearchParams {
   embedding: number[]; // may be empty for keyword-only
   bigrams: string[];
   projectId?: string | null;
+  /** Project chunks only (exclude global). Filtered in SQL, in both arms,
+   *  so global chunks can never crowd project chunks out of the
+   *  candidate window. Without a projectId this matches nothing. */
+  projectOnly?: boolean;
   topK: number;
   /** Candidates per arm before fusion. */
   limit?: number;
@@ -42,7 +46,8 @@ const RRF_K = 60;
  *   keyword arm — token overlap (bigrams &&) ranked by tsvector rank and
  *                 trigram similarity
  * A chunk found by either arm is a candidate; score = Σ 1/(k + rank).
- * Scope: global chunks plus the project's own when a project is given.
+ * Scope: global chunks plus the project's own when a project is given,
+ * or the project's own only with `projectOnly`.
  */
 /**
  * Build the hybrid-search SQL and its positional params. Split out of
@@ -65,9 +70,11 @@ export function buildHybridQuery(p: HybridSearchParams): { sql: string; params: 
   const castDim = (VECTOR_INDEX_DIMS as readonly number[]).includes(dim) ? `::vector(${dim})` : "";
 
   const params: unknown[] = [p.query, p.bigrams, limit];
-  const scope = p.projectId
-    ? (params.push(p.projectId), `(c.project_id IS NULL OR c.project_id = $${params.length})`)
-    : `c.project_id IS NULL`;
+  const scope = p.projectOnly
+    ? (p.projectId ? (params.push(p.projectId), `c.project_id = $${params.length}`) : `false`)
+    : p.projectId
+      ? (params.push(p.projectId), `(c.project_id IS NULL OR c.project_id = $${params.length})`)
+      : `c.project_id IS NULL`;
 
   let vectorCte = `vec AS (SELECT NULL::uuid AS id, NULL::bigint AS r WHERE false)`;
   if (hasVector) {

@@ -1,5 +1,6 @@
 import type { ModelProviderConfig } from "@orbitmind/shared";
 import { providerTargetUrl } from "./config";
+import { fetchWithRedirectPolicy } from "../ssrf";
 
 /**
  * Multi-provider embedding support.
@@ -50,7 +51,7 @@ export async function embedTexts(
   if (provider.id === "gemini") {
     const out: EmbeddingResult[] = [];
     for (const text of texts) {
-      const res = await fetch(`${base}/models/${model}:embedContent`, {
+      const res = await fetchWithRedirectPolicy(`${base}/models/${model}:embedContent`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({ content: { parts: [{ text }] } }),
@@ -65,7 +66,7 @@ export async function embedTexts(
   }
 
   // OpenAI-compatible (incl. custom providers).
-  const res = await fetch(`${base}/embeddings`, {
+  const res = await fetchWithRedirectPolicy(`${base}/embeddings`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({ model, input: texts }),

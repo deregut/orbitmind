@@ -374,6 +374,38 @@ export async function pruneBackups(keep = 10): Promise<{ deleted: string[]; erro
 
 // ---------- restore ----------
 
+/** Tables a v<=2 dump legitimately lacks (added after format v2). */
+const TABLES_ADDED_AFTER_V2 = new Set(["todos"]);
+
+/**
+ * Validate a dump's table payloads before anything is written. Every
+ * table the format version carries must be present as an array of row
+ * objects; a missing or malformed table aborts the restore with the
+ * database untouched. (Previously only `settings` was checked, and the
+ * swap deleted every table, then silently skipped non-array payloads —
+ * a truncated dump restored as an empty database.)
+ */
+export function validateBackupDump(dump: Record<string, unknown>): void {
+  const bad = (why: string) => Object.assign(new Error(`Backup is invalid: ${why}`), { status: 422 });
+  const version = Number(dump.version ?? 1);
+  if (!Number.isFinite(version) || version < 1) throw bad("missing or invalid format version");
+  if (version > BACKUP_FORMAT_VERSION) {
+    throw bad(`format v${version} is newer than this server supports`);
+  }
+  for (const [name] of TABLES) {
+    const rows = dump[name];
+    if (rows === undefined && version <= 2 && TABLES_ADDED_AFTER_V2.has(name)) continue;
+    if (!Array.isArray(rows)) throw bad(`table "${name}" is missing or not an array`);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i] as unknown;
+      if (!r || typeof r !== "object" || Array.isArray(r)) throw bad(`table "${name}" row ${i} is not an object`);
+    }
+  }
+  if (!Array.isArray(dump.settings) || dump.settings.length === 0) {
+    throw bad("no settings row; refusing to restore (it would lock you out)");
+  }
+}
+
 /** JSON turns Dates into strings; convert them back for timestamp columns. */
 function reviveRow(table: PgTable, row: Record<string, unknown>): Record<string, unknown> {
   const cols = getTableColumns(table);
@@ -405,16 +437,23 @@ export async function restoreBackup(storageKey: string): Promise<{
 
   const dump = JSON.parse(new TextDecoder().decode(await getObject(storageKey))) as Record<string, unknown>;
   const version = Number(dump.version ?? 1);
-  if (version > BACKUP_FORMAT_VERSION) {
-    throw Object.assign(new Error(`Backup format v${version} is newer than this server supports`), { status: 422 });
-  }
-  if (!Array.isArray(dump.settings) || dump.settings.length === 0) {
-    throw Object.assign(new Error("Backup has no settings row; refusing to restore (it would lock you out)."), { status: 422 });
-  }
+  // Full payload validation up front: a malformed dump aborts here,
+  // before the safety backup and before any body or row is written.
+  validateBackupDump(dump);
   const manifest = parseBackupManifest(dump, storageKey);
   const roots = projectRoots(dump.projects);
 
   const safety = await createBackup();
+  if (safety.objectsMissing > 0) {
+    // The safety backup is the undo path for this restore; if some
+    // current file bodies could not be copied into it, restoring would
+    // destroy them with no way back. Abort (the partial safety backup
+    // stays listed; fix the missing bodies and retry).
+    throw Object.assign(
+      new Error(`Restore aborted: the safety backup could not copy ${safety.objectsMissing} file ${safety.objectsMissing === 1 ? "body" : "bodies"}, so the current state cannot be fully restored afterwards. Safety backup: ${safety.key}`),
+      { status: 422 },
+    );
+  }
 
   // Bodies first: a stored entry that cannot be fetched, verified, or
   // written aborts the restore before the database is touched. Entries

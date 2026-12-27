@@ -1,4 +1,5 @@
 import { type LLMAdapter, type AdapterContext, type ChatMessage, type LLMRunOptions, sseData, providerError } from "./adapters";
+import { fetchWithRedirectPolicy } from "../ssrf";
 
 interface GeminiPart {
   text?: string;
@@ -69,7 +70,7 @@ export function geminiAdapter(cfg: AdapterContext): LLMAdapter {
     async chat(opts, emit) {
       const base = (cfg.baseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/$/, "");
       const url = `${base}/models/${encodeURIComponent(opts.model)}:streamGenerateContent?alt=sse`;
-      const res = await fetch(url, {
+      const res = await fetchWithRedirectPolicy(url, {
         method: "POST",
         headers: { "content-type": "application/json", "x-goog-api-key": cfg.apiKey },
         body: JSON.stringify({
