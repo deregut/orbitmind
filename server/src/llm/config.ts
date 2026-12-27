@@ -28,6 +28,22 @@ export async function loadProviders(settings?: Settings | null): Promise<ModelPr
   return s.models.filter((p) => p.enabled);
 }
 
+/** A provider references a vault secret that could not be resolved for its
+ *  endpoint host (secret missing, or the host is not on the secret's
+ *  allowedDomains). Thrown instead of silently sending an empty key, which
+ *  used to surface as an opaque provider 401 — or a long stall. */
+export class MissingProviderKeyError extends Error {
+  constructor(keyRef: string, host: string) {
+    super(
+      `API key "${keyRef}" could not be resolved for host "${host || "(unknown)"}": ` +
+      `the secret is missing or this host is not on its allowed domains. ` +
+      `Re-save the key for this provider in Settings (the key is bound to the provider's endpoint host), ` +
+      `or clear the key reference if this provider needs no key.`,
+    );
+    this.name = "MissingProviderKeyError";
+  }
+}
+
 export async function resolveProvider(providerId: string, settings?: Settings | null): Promise<ResolvedProvider | null> {
   if (!providerId) return null;
   const provider = (await loadProviders(settings)).find((p) => p.id === providerId);
@@ -35,7 +51,9 @@ export async function resolveProvider(providerId: string, settings?: Settings | 
   // Domain-bound: the key is only decrypted for the provider's effective
   // endpoint host (its baseUrl, or the provider-type default below).
   const host = hostOfTarget(providerTargetUrl(provider));
-  const apiKey = provider.keyRef && host ? (await resolveSecret(provider.keyRef, host)) ?? "" : "";
+  if (!provider.keyRef) return { provider, apiKey: "" };
+  const apiKey = host ? await resolveSecret(provider.keyRef, host) : null;
+  if (!apiKey) throw new MissingProviderKeyError(provider.keyRef, host ?? "");
   return { provider, apiKey };
 }
 

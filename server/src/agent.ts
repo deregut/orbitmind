@@ -321,6 +321,9 @@ const CONTEXT_OVERFLOW = /context.{0,20}(length|window|limit)|maximum context|to
 export function isRetryableLLMError(e: unknown): boolean {
   const err = e as Error & { status?: number };
   if (err?.name === "AbortError") return false;
+  // A stalled provider will very likely stall again; retrying would just
+  // multiply the idle timeout. Surface it immediately instead.
+  if (err?.name === "LLMIdleTimeoutError") return false;
   if (err instanceof ProviderError) return err.status === 429 || err.status >= 500 || err.status === 408;
   return RETRYABLE.test(err?.message ?? "");
 }
@@ -476,10 +479,10 @@ export function toChatHistory(rows: MsgRow[]): ChatMessage[] {
   return repaired;
 }
 
-async function memoryPreamble(settings: Settings | null, query: string, ctx: { projectId: string | null; conversationId: string }): Promise<string> {
+async function memoryPreamble(settings: Settings | null, query: string, ctx: { projectId: string | null; conversationId: string }, signal?: AbortSignal): Promise<string> {
   if (!settings?.memory?.enabled || !query.trim()) return "";
   try {
-    const hits = await searchMemories(query, ctx, settings.memory.topK ?? 6);
+    const hits = await searchMemories(query, ctx, settings.memory.topK ?? 6, signal);
     if (!hits.length) return "";
     return `\n\nRelevant memories (may be outdated; verify before relying on them):\n${hits.map((h) => `- ${h.content}`).join("\n")}`;
   } catch {
@@ -493,10 +496,11 @@ async function kbPreamble(
   query: string,
   projectId: string | null,
   projectKbConfig?: Partial<KBConfig> | null,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (!effectiveKbConfig(settings?.kb, projectKbConfig, settings?.kb?.topK ?? 6).enabled || !query.trim()) return "";
   try {
-    const hits = await searchKnowledge(query, projectId, settings?.kb?.topK ?? 6, settings, { projectKbConfig });
+    const hits = await searchKnowledge(query, projectId, settings?.kb?.topK ?? 6, settings, { projectKbConfig, signal });
     if (!hits.length) return "";
     return `\n\nKnowledge base excerpts that may help (cite the file name when you use one; ignore them if irrelevant):\n${hits
       .map((h) => `[${h.filename}]\n${h.content.slice(0, 1200)}`).join("\n---\n")}`;
@@ -716,8 +720,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   // other, each with its own embedding call, before the first token).
   const retrievalCtx = { projectId: conversation.projectId, conversationId: conversation.id };
   const earlyQuery = !opts.regenerate && opts.userInput?.trim() ? opts.userInput : null;
-  const memoryP = earlyQuery ? memoryPreamble(settings, earlyQuery, retrievalCtx) : null;
-  const kbP = earlyQuery ? kbPreamble(settings, earlyQuery, conversation.projectId, project?.kbConfig as Partial<KBConfig> | null) : null;
+  const memoryP = earlyQuery ? memoryPreamble(settings, earlyQuery, retrievalCtx, opts.signal) : null;
+  const kbP = earlyQuery ? kbPreamble(settings, earlyQuery, conversation.projectId, project?.kbConfig as Partial<KBConfig> | null, opts.signal) : null;
 
   // ---- tools ----
   // The agent's own whitelist intersected with any inherited (parent)
@@ -881,8 +885,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
       : Promise.resolve(conversation.summary ?? ""))
     : Promise.resolve("");
   const [memoryText, kbText, summary, skillsText] = await Promise.all([
-    (memoryP ?? memoryPreamble(settings, lastUserText, retrievalCtx)).catch(() => ""),
-    (kbP ?? kbPreamble(settings, lastUserText, conversation.projectId, project?.kbConfig as Partial<KBConfig> | null)).catch(() => ""),
+    (memoryP ?? memoryPreamble(settings, lastUserText, retrievalCtx, opts.signal)).catch(() => ""),
+    (kbP ?? kbPreamble(settings, lastUserText, conversation.projectId, project?.kbConfig as Partial<KBConfig> | null, opts.signal)).catch(() => ""),
     summaryP,
     // Skill discovery only matters when the model can actually load one.
     toolDefs.some((t) => t.name === "skill_load") ? skillsPreamble() : Promise.resolve(""),
