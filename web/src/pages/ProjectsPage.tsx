@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
+import { FilesPage } from "./FilesPage";
 import { api } from "../lib/client";
 import { t } from "../lib/i18n";
 import { Button } from "../components/ui/button";
@@ -9,6 +10,8 @@ import { Badge } from "../components/ui/badge";
 import { Modal } from "../components/ui/modal";
 import { ModelSelect } from "../components/ModelSelect";
 import { PermissionSelect } from "../components/PermissionSelect";
+import { GenerationFields } from "../components/GenerationFields";
+import type { GenerationParams } from "@orbitmind/shared";
 
 interface Project {
   id: string;
@@ -17,9 +20,12 @@ interface Project {
   defaultModel: string;
   defaultPermissionMode: string;
   filesRoot?: string | null;
+  generation?: GenerationParams;
 }
 
-const EMPTY = { name: "", instructions: "", defaultModel: "", defaultPermissionMode: "inherit", filesRoot: "" };
+// The project's folder is created by the server (projects/<name>-<id>).
+const EMPTY: { name: string; instructions: string; defaultModel: string; defaultPermissionMode: string; generation: GenerationParams } =
+  { name: "", instructions: "", defaultModel: "", defaultPermissionMode: "inherit", generation: {} };
 
 export function ProjectsPage() {
   const navigate = useNavigate();
@@ -35,7 +41,7 @@ export function ProjectsPage() {
   const startNew = () => { setEditing(null); setForm(EMPTY); setError(""); setOpen(true); };
   const startEdit = (p: Project) => {
     setEditing(p.id);
-    setForm({ name: p.name, instructions: p.instructions, defaultModel: p.defaultModel, defaultPermissionMode: p.defaultPermissionMode, filesRoot: p.filesRoot ?? "" });
+    setForm({ name: p.name, instructions: p.instructions, defaultModel: p.defaultModel, defaultPermissionMode: p.defaultPermissionMode, generation: p.generation ?? {} });
     setError("");
     setOpen(true);
   };
@@ -43,7 +49,7 @@ export function ProjectsPage() {
   const save = async () => {
     setError("");
     try {
-      const payload = { ...form, filesRoot: form.filesRoot.trim() || undefined };
+      const payload = { ...form };
       if (editing) await api.put(`/api/projects/${editing}`, payload);
       else await api.post("/api/projects", payload);
       setOpen(false);
@@ -81,10 +87,11 @@ export function ProjectsPage() {
             <div className="mt-3 flex flex-wrap gap-2">
               <Badge>{p.defaultModel || t("common.default")}</Badge>
               <Badge>{perm(p.defaultPermissionMode)}</Badge>
-              {p.filesRoot && <Badge>📁 {p.filesRoot}</Badge>}
+              {p.filesRoot && <Badge title={t("project.folder")}>📁 {p.filesRoot}</Badge>}
             </div>
             <div className="mt-3 flex gap-2">
               <Button size="sm" variant="accent" onClick={() => newChat(p)}>{t("project.newChat")}</Button>
+              <Button size="sm" variant="outline" onClick={() => navigate(`/projects/${p.id}/files`)}>{t("project.files")}</Button>
               <Button size="sm" variant="outline" onClick={() => startEdit(p)}>{t("common.edit")}</Button>
               <Button size="sm" variant="ghost" onClick={() => remove(p)}>{t("common.delete")}</Button>
             </div>
@@ -98,14 +105,33 @@ export function ProjectsPage() {
           <Input placeholder={t("project.name")} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
           <Textarea placeholder={t("project.instructions")} rows={4} value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} />
           <ModelSelect className="w-full" value={form.defaultModel} onChange={(v) => setForm({ ...form, defaultModel: v })} />
-          <Input placeholder={t("project.filesRootPh")} value={form.filesRoot} onChange={(e) => setForm({ ...form, filesRoot: e.target.value })} />
           <div className="text-xs text-slate-400">{t("project.defaultPermission")}</div>
           <PermissionSelect value={form.defaultPermissionMode}
             onChange={(v) => { if (v !== "root" || window.confirm(t("perm.rootConfirm"))) setForm({ ...form, defaultPermissionMode: v }); }} />
+          <div className="text-xs text-slate-400">{t("gen.title")}</div>
+          <GenerationFields value={form.generation} onChange={(generation) => setForm({ ...form, generation })} />
           {error && <p className="text-xs text-red-400">{error}</p>}
           <Button variant="accent" className="w-full justify-center" onClick={save} disabled={!form.name.trim()}>{t("common.save")}</Button>
         </div>
       </Modal>
+    </div>
+  );
+}
+
+/** A project's own files: everything in its folder, uploads land there too. */
+export function ProjectFilesPage() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const [project, setProject] = useState<Project | null>(null);
+  useEffect(() => { if (id) api.get<Project>(`/api/projects/${id}`).then(setProject).catch(() => navigate("/projects")); }, [id, navigate]);
+  if (!id) return null;
+  return (
+    <div>
+      <div className="px-6 pt-4 max-w-4xl mx-auto flex items-center gap-2 text-sm">
+        <button className="text-slate-400 hover:text-slate-200" onClick={() => navigate("/projects")}>← {t("nav.projects")}</button>
+        {project?.filesRoot && <span className="text-xs text-slate-500 font-mono">📁 {project.filesRoot}</span>}
+      </div>
+      <FilesPage projectId={id} title={project ? `${project.name} · ${t("project.files")}` : t("project.files")} />
     </div>
   );
 }

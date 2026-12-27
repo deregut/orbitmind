@@ -69,7 +69,10 @@ This means the operator touches environment files exactly once (first run).
   Modes: ask, auto, read-only, and root (unattended: every tool allowed,
   nothing waits for a person). Each level can inherit the next one.
 - **Code execution:** server-side JS runs in QuickJS WASM (no network, hard
-  time, memory and stack limits).
+  time, memory and stack limits). Python runs in Pyodide in a short-lived
+  child process under Node's permission model (read-only Pyodide files, no
+  child processes, no code generation from strings, network limited to the
+  package CDN, timeout and memory cap).
 - **Frontend:** Markdown is sanitized with DOMPurify (no scripts/handlers,
   http(s)/mailto links only); a strict CSP is sent with every response.
 
@@ -109,7 +112,12 @@ so a client can disconnect and re-attach (`GET /api/chat/stream/:id`), and
 `POST /api/chat/stop/:id` aborts. The loop retries transient model errors,
 continues output cut off by the token limit, keeps the transcript under a
 context budget, and on hitting the step limit writes a progress summary.
-Limits live in Settings → `agent`.
+Limits live in Settings → `agent`. Before each call the loop estimates the
+prompt (calibrated by the provider's reported input tokens); at
+`compactAt` (default 90%) of the model's context window it has the model
+summarize the older steps and saves that as a `summary` message, which
+later turns start from. With several instances, the `agent_runs` table
+holds one run per conversation, heartbeats and stop requests.
 
 ## Scheduler
 

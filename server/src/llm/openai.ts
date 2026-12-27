@@ -67,7 +67,8 @@ export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
           tools,
           ...(reasoningModel
             ? { max_completion_tokens: opts.maxTokens }
-            : { temperature: opts.temperature ?? 0.7, max_tokens: opts.maxTokens }),
+            : { temperature: opts.temperature ?? 0.7, max_tokens: opts.maxTokens, ...(opts.topP !== undefined ? { top_p: opts.topP } : {}) }),
+          ...(opts.reasoningEffort ? { reasoning_effort: opts.reasoningEffort } : {}),
           stream: true,
           stream_options: { include_usage: true },
         }),

@@ -35,6 +35,8 @@ export const conversations = pgTable("conversations", {
   /** Rolling summary of messages older than the history window. */
   summary: text("summary"),
   summaryUpto: timestamp("summary_upto", { withTimezone: true }),
+  /** Sampling / reasoning parameters for this conversation (GenerationParams). */
+  generation: jsonb("generation").notNull().default({}),
 });
 
 export const messages = pgTable("messages", {
@@ -67,6 +69,8 @@ export const projects = pgTable("projects", {
   permission: jsonb("permission").notNull().default({}),
   filesRoot: text("files_root"),
   kbConfig: jsonb("kb_config"),
+  /** Sampling / reasoning parameters for the project's chats (GenerationParams). */
+  generation: jsonb("generation").notNull().default({}),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -179,6 +183,8 @@ export const agents = pgTable("agents", {
   permissionMode: text("permission_mode").notNull().default("inherit"),
   /** Step budget per run; null = Settings → agent.taskMaxSteps. */
   maxSteps: integer("max_steps"),
+  /** Sampling / reasoning parameters for this agent (GenerationParams). */
+  generation: jsonb("generation").notNull().default({}),
   /** sha256 of the bearer token other agents use to call this one over A2A (null = not exposed). */
   a2aTokenHash: text("a2a_token_hash"),
 });
@@ -290,4 +296,16 @@ export const remoteAgents = pgTable("remote_agents", {
   card: jsonb("card"),
   enabled: boolean("enabled").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** One row per agent run in progress, shared by every server instance: it
+ *  keeps a conversation to one run at a time, tells any instance which runs
+ *  are live (heartbeat), and carries a stop request to the instance that
+ *  owns the run. */
+export const agentRuns = pgTable("agent_runs", {
+  conversationId: uuid("conversation_id").primaryKey(),
+  instanceId: text("instance_id").notNull(),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }).notNull().defaultNow(),
+  stopRequested: boolean("stop_requested").notNull().default(false),
 });

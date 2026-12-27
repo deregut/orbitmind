@@ -302,4 +302,64 @@ describe.skipIf(!hasDb)("HTTP API (auth, permissions, approvals, schedules, back
     expect((await call("/api/settings", { method: "PUT", json: { permissionMode: "ask", agent: { maxSteps: 80 } } })).status).toBe(200);
     expect((await loadSettings())?.agent?.maxSteps).toBe(80);
   });
+
+  it("coordinates runs across server instances through the database", async () => {
+    const { runRaw } = await import("../src/db/client");
+    const conv = await (await call("/api/conversations", { method: "POST", json: { title: "multi", model: "mock-sse:m" } })).json();
+    // Another instance owns a live run on this conversation.
+    await runRaw(`INSERT INTO agent_runs (conversation_id, instance_id) VALUES ($1, 'other-instance')`, [conv.id]);
+    expect((await call("/api/chat/stream", { method: "POST", json: { conversationId: conv.id, prompt: "hi" } })).status).toBe(409);
+    const active = await (await call("/api/chat/active")).json();
+    expect(active.find((a: { conversationId: string }) => a.conversationId === conv.id)?.local).toBe(false);
+    // Stop is handed to the owner through the table.
+    expect((await (await call(`/api/chat/stop/${conv.id}`, { method: "POST", json: {} })).json()).ok).toBe(true);
+    const [row] = (await runRaw(`SELECT stop_requested FROM agent_runs WHERE conversation_id = $1`, [conv.id])) as Array<{ stop_requested: boolean }>;
+    expect(row!.stop_requested).toBe(true);
+    // Attaching from this instance follows the remote run until it ends.
+    const follow = call(`/api/chat/stream/${conv.id}`);
+    await new Promise((r) => setTimeout(r, 300));
+    await runRaw(`DELETE FROM agent_runs WHERE conversation_id = $1`, [conv.id]);
+    const events = (await (await follow).text()).split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+    expect(events[0]).toMatchObject({ type: "attached", remote: true });
+    expect(events.at(-1).type).toBe("remote_end");
+    // A dead instance's claim (no heartbeat) is taken over.
+    await runRaw(`INSERT INTO agent_runs (conversation_id, instance_id, heartbeat_at) VALUES ($1, 'dead', now() - interval '5 minutes')`, [conv.id]);
+    const res = await call("/api/chat/stream", { method: "POST", json: { conversationId: conv.id, prompt: "hi" } });
+    expect(res.status).toBe(200);
+    await res.text();
+  }, 20_000);
+
+  it("hides subagent conversations from the chat list", async () => {
+    const { getDb } = await import("../src/db/client");
+    const schema = await import("../src/db/schema");
+    await getDb().insert(schema.conversations).values({ title: "Subagent: look something up", model: "" });
+    const list = await (await call("/api/conversations")).json();
+    expect(list.some((c: { title: string }) => c.title.startsWith("Subagent: "))).toBe(false);
+  });
+
+  it("gives every project its own folder, and lists files per project", async () => {
+    const fs = await import("node:fs/promises");
+    const project = await (await call("/api/projects", { method: "POST", json: { name: "Acme Site", filesRoot: "" } })).json();
+    expect(project.filesRoot).toMatch(/^projects\/acme-site-[0-9a-f]{8}$/);
+    await fs.stat(path.join(process.env.WORKSPACE_ROOT!, project.filesRoot)); // created
+    const cjk = await (await call("/api/projects", { method: "POST", json: { name: "我的專案" } })).json();
+    expect(cjk.filesRoot).toMatch(/^projects\/[0-9a-f]{8}$/);
+    // A file the agent writes in a project chat goes into that folder.
+    const conv = await (await call("/api/conversations", { method: "POST", json: { title: "f", projectId: project.id, permissionMode: "root" } })).json();
+    const w = await (await call("/api/chat/run", { method: "POST", json: { conversationId: conv.id, tool: "file_write", input: { path: "notes.md", content: "hi" } } })).json();
+    expect(w.ok).toBe(true);
+    expect(await fs.readFile(path.join(process.env.WORKSPACE_ROOT!, project.filesRoot, "notes.md"), "utf8")).toBe("hi");
+    const listed = await (await call(`/api/files?projectId=${project.id}`)).json();
+    expect(listed.map((f: { name: string }) => f.name)).toContain("notes.md");
+    const other = await (await call(`/api/files?projectId=${cjk.id}`)).json();
+    expect(other.length).toBe(0);
+    // Older projects without a folder are given one.
+    const { runRaw } = await import("../src/db/client");
+    const [old] = (await runRaw(`INSERT INTO projects (name, default_model) VALUES ('Legacy One', '') RETURNING id`)) as Array<{ id: string }>;
+    await runRaw(`DELETE FROM _orbitmind_migrations WHERE id = '0016_project_folders'`);
+    const { runMigrations } = await import("../src/db/migrate");
+    await runMigrations();
+    const fixed = await (await call(`/api/projects/${old!.id}`)).json();
+    expect(fixed.filesRoot).toMatch(/^projects\/legacy-one-[0-9a-f]{8}$/);
+  });
 });

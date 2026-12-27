@@ -6,7 +6,7 @@ import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { ChatPage } from "./pages/ChatPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
-import { FilesPage } from "./pages/FilesPage";
+import { ProjectFilesPage } from "./pages/ProjectsPage";
 import { KnowledgeBasePage } from "./pages/KnowledgeBasePage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { SkillsPage } from "./pages/SkillsPage";
@@ -23,7 +23,6 @@ const NAV = [
   { to: "/chat", key: "nav.chat" },
   { to: "/groups", key: "nav.groups" },
   { to: "/projects", key: "nav.projects" },
-  { to: "/files", key: "nav.files" },
   { to: "/kb", key: "nav.knowledge" },
   { to: "/memory", key: "nav.memory" },
   { to: "/skills", key: "nav.skills" },
@@ -79,7 +78,7 @@ export default function App() {
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/chat/:id" element={<ChatPage />} />
           <Route path="/projects" element={<ProjectsPage />} />
-          <Route path="/files" element={<FilesPage />} />
+          <Route path="/projects/:id/files" element={<ProjectFilesPage />} />
           <Route path="/kb" element={<KnowledgeBasePage />} />
           <Route path="/memory" element={<MemoryPage />} />
           <Route path="/skills" element={<SkillsPage />} />

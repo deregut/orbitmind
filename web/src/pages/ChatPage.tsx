@@ -5,7 +5,7 @@ import { t } from "../lib/i18n";
 import { renderMarkdown, renderMermaidIn } from "../lib/markdown";
 import { streamGet, streamPost } from "../lib/sse";
 import {
-  buildTree, deepestLeaf, download, pathTo, siblingsOf, toMarkdown, toTurns,
+  buildTree, deepestLeaf, download, pathTo, siblingsOf, toMarkdown, toTurns, turnUsage, formatTokens,
   type ChatMessage, type Turn,
 } from "../lib/chat-tree";
 import { Button } from "../components/ui/button";
@@ -14,6 +14,9 @@ import { Badge } from "../components/ui/badge";
 import { ModelSelect } from "../components/ModelSelect";
 import { InteractionCard, type Interaction } from "../components/InteractionCard";
 import { PermissionSelect } from "../components/PermissionSelect";
+import { GenerationFields } from "../components/GenerationFields";
+import { Modal } from "../components/ui/modal";
+import type { GenerationParams } from "@orbitmind/shared";
 
 interface Conversation {
   id: string;
@@ -23,6 +26,7 @@ interface Conversation {
   updatedAt: string;
   permissionMode?: string;
   permission?: Record<string, unknown>;
+  generation?: GenerationParams;
 }
 
 /** What the live (streaming) turn shows before it is reloaded from the server. */
@@ -34,6 +38,9 @@ interface Live {
   interactions: Interaction[];
   steps: number;
   userText?: string;
+  compactions: Array<{ beforeTokens: number; afterTokens: number }>;
+  /** The run lives on another server instance; only coarse updates arrive. */
+  remote?: boolean;
 }
 
 type ServerEvent =
@@ -48,7 +55,10 @@ type ServerEvent =
   | { type: "usage" }
   | { type: "done"; result: { text: string; stoppedReason: string; model: string; provider: string } }
   | { type: "error"; message: string }
-  | { type: "attached"; startedAt: number }
+  | { type: "attached"; startedAt?: number; remote?: boolean }
+  | { type: "compaction"; beforeTokens: number; afterTokens: number; contextWindow: number }
+  | { type: "refresh" }
+  | { type: "remote_end" }
   | { type: "idle" };
 
 export function ChatPage() {
@@ -102,7 +112,7 @@ export function ChatPage() {
   const follow = useCallback(async (convId: string, start: (onEvent: (e: ServerEvent) => void, signal: AbortSignal) => Promise<void>, userText?: string) => {
     setError("");
     setStopped(null);
-    setLive({ text: "", reasoning: "", tools: [], interactions: [], steps: 0, userText });
+    setLive({ text: "", reasoning: "", tools: [], interactions: [], steps: 0, userText, compactions: [] });
     const ac = new AbortController();
     abortRef.current = ac;
     liveConv.current = convId;
@@ -125,6 +135,9 @@ export function ChatPage() {
           }
         });
         if (e.type === "error") { setError(e.message); setStopped("error"); }
+        if (e.type === "attached" && e.remote) setLive((l) => (l ? { ...l, remote: true } : l));
+        if (e.type === "compaction") setLive((l) => (l ? { ...l, compactions: [...l.compactions, { beforeTokens: e.beforeTokens, afterTokens: e.afterTokens }] } : l));
+        if (e.type === "refresh") loadConv(convId).catch(() => {});
         if (e.type === "done" && e.result.stoppedReason === "max_steps") setStopped("max_steps");
       }, ac.signal);
     } catch (e) {
@@ -171,6 +184,13 @@ export function ChatPage() {
   const stop = async () => {
     if (id) await api.post(`/api/chat/stop/${id}`, {}).catch(() => {});
     abortRef.current?.abort();
+  };
+
+  const [paramsOpen, setParamsOpen] = useState(false);
+  const saveGeneration = async (generation: GenerationParams) => {
+    if (!id) return;
+    setConv((c) => (c ? { ...c, generation } : c));
+    await api.put(`/api/conversations/${id}`, { generation }).catch((e) => setError((e as Error).message));
   };
 
   const saveMode = async (mode: string) => {
@@ -284,6 +304,7 @@ export function ChatPage() {
                 <PermissionSelect className="h-8 max-w-[160px]" showHint={false}
                   value={conv && Object.keys(conv.permission ?? {}).length ? undefined : conv?.permissionMode} onChange={saveMode} />
               </div>
+              <Button size="sm" variant="ghost" onClick={() => setParamsOpen(true)}>{t("chat.params")}</Button>
               <Button size="sm" variant="ghost" onClick={() => exportAs("md")}>{t("chat.exportMarkdown")}</Button>
               <Button size="sm" variant="ghost" onClick={() => exportAs("json")}>{t("chat.exportJson")}</Button>
             </>
@@ -313,6 +334,10 @@ export function ChatPage() {
             <div ref={bottomRef} />
           </div>
         </div>
+
+        <Modal open={paramsOpen} onClose={() => setParamsOpen(false)} title={t("gen.title")}>
+          <GenerationFields value={conv?.generation} onChange={saveGeneration} />
+        </Modal>
 
         <footer className="border-t border-ink-700 p-4">
           <div className="max-w-3xl mx-auto flex items-end gap-2">
@@ -390,9 +415,15 @@ function TurnView({ turn, tree, busy, onRegenerate, onEdit, onSwitch }: {
   const finalText = turn.messages.filter((m) => m.role === "assistant" && m.content && m.content !== "(no text)").map((m) => m.content).join("\n\n");
   const reasoning = turn.messages.map((m) => m.reasoning).filter(Boolean).join("\n\n");
   const calls = turn.messages.flatMap((m) => (m.role === "assistant" ? m.toolCalls ?? [] : []));
+  const summaries = turn.messages.filter((m) => m.role === "summary");
+  const u = turnUsage(turn.messages);
   return (
     <div className="flex flex-col items-start gap-1 group">
       <div className="max-w-[90%] w-full bg-ink-900 border border-ink-700 rounded-xl px-4 py-2.5 space-y-2">
+        {summaries.map((m) => {
+          const meta = m.parts?.find((p) => p.type === "meta");
+          return <Compaction key={m.id} before={meta?.beforeTokens} after={meta?.afterTokens} text={m.content} />;
+        })}
         {reasoning && <Reasoning text={reasoning} />}
         {calls.map((tc, i) => {
           const r = results.get(tc.id);
@@ -403,6 +434,13 @@ function TurnView({ turn, tree, busy, onRegenerate, onEdit, onSwitch }: {
       <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
         <BranchSwitcher tree={tree} msg={turn.head} onSwitch={onSwitch} busy={busy} />
         {turn.head.model && <span className="text-xs text-slate-600">{turn.head.model}</span>}
+        {u.steps > 0 && (u.input > 0 || u.output > 0) && (
+          <span className="text-xs text-slate-600">
+            {t("chat.turnUsage", { steps: u.steps, input: formatTokens(u.input), output: formatTokens(u.output) })}
+            {u.cost > 0 ? ` · $${u.cost.toFixed(u.cost < 0.01 ? 4 : 2)}` : ""}
+            {u.contextWindow > 0 ? ` · ${t("chat.contextUse", { used: formatTokens(u.contextTokens), window: formatTokens(u.contextWindow) })} (${Math.round((u.contextTokens / u.contextWindow) * 100)}%)` : ""}
+          </span>
+        )}
         <button className="text-xs text-slate-500 hover:text-slate-200" onClick={() => navigator.clipboard.writeText(finalText)}>{t("chat.copy")}</button>
         <button className="text-xs text-slate-500 hover:text-slate-200" disabled={busy} onClick={onRegenerate}>{t("chat.regenerate")}</button>
       </div>
@@ -425,12 +463,29 @@ function LiveTurn({ live }: { live: Live }) {
         </div>
       )}
       <div className="max-w-[90%] bg-ink-900 border border-ink-700 rounded-xl px-4 py-2.5 space-y-2">
+        {live.remote && <div className="text-xs text-slate-500">{t("chat.remoteRun")}</div>}
+        {live.compactions.map((c, i) => <Compaction key={i} before={c.beforeTokens} after={c.afterTokens} />)}
         {live.reasoning && <Reasoning text={live.reasoning} open />}
         {live.tools.map((tl) => <ToolCard key={tl.id} name={tl.name} args={tl.arguments} ok={tl.ok} output={tl.output} />)}
         {live.interactions.map((it) => <InteractionCard key={it.id} item={it} />)}
         {live.text ? <Markdown text={live.text} streaming /> : <span className="text-slate-500 text-sm animate-pulse">{t("chat.thinking")}</span>}
       </div>
     </>
+  );
+}
+
+/** A context compaction: what it saved, and the summary that replaced the older steps. */
+function Compaction({ before, after, text }: { before?: number; after?: number; text?: string }) {
+  const [show, setShow] = useState(false);
+  return (
+    <div className="rounded-lg border border-amber-800/50 bg-amber-950/20 text-xs">
+      <button className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-amber-300" onClick={() => text && setShow(!show)}>
+        <span>🗜</span><span>{t("chat.compacted")}</span>
+        {before !== undefined && after !== undefined && <span className="text-amber-400/70">{t("chat.compactedDetail", { before: formatTokens(before), after: formatTokens(after) })}</span>}
+        {text && <span className="ml-auto">{show ? "▾" : "▸"}</span>}
+      </button>
+      {show && text && <div className="border-t border-amber-800/40 px-2.5 py-2 whitespace-pre-wrap text-slate-300 max-h-64 overflow-auto">{text}</div>}
+    </div>
   );
 }
 

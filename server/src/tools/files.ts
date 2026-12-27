@@ -26,6 +26,14 @@ export function currentProjectId(): string | null {
   return scope.getStore()?.projectId ?? null;
 }
 
+/** The folder a project gets when it is created: projects/<name>-<id8>
+ *  (just projects/<id8> when the name has no ASCII letters or digits). */
+export function projectFolderFor(name: string, id: string): string {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "");
+  const short = id.replace(/-/g, "").slice(0, 8);
+  return `projects/${slug ? `${slug}-` : ""}${short}`;
+}
+
 /** A project's file space: `filesRoot` is a sub-directory of the workspace. */
 export function projectRoot(filesRoot?: string | null): string {
   const base = baseRoot();
