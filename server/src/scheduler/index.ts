@@ -1,7 +1,9 @@
 import { getDb } from "../db/client";
 import { schedules, tasks, agents, conversations } from "../db/schema";
-import { and, eq, inArray, isNull, lte, lt, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import { computeNextRun } from "./cron";
+import { cleanupApprovals } from "../approvals";
+import { pruneBackups } from "../backup";
 
 export { computeNextRun } from "./cron";
 export type ScheduledTask = typeof schedules.$inferSelect;
@@ -20,9 +22,14 @@ export type ScheduledTask = typeof schedules.$inferSelect;
  */
 
 const MAX_CONCURRENT_TASKS = Number(process.env.MAX_CONCURRENT_TASKS ?? 2);
-/** A task still "running" this long after it started is treated as lost
- *  (crash, restart, serverless timeout). Long tasks need a generous value. */
-const STALE_TASK_MS = Number(process.env.STALE_TASK_MINUTES ?? 360) * 60_000;
+/** A task still "running" whose heartbeat (tasks.heartbeatAt, refreshed
+ *  every HEARTBEAT_MS by executeTask; startedAt for rows claimed before
+ *  heartbeats existed) is older than this is treated as lost (crash,
+ *  restart, serverless timeout). With a 30 s heartbeat, 5 minutes of
+ *  silence is conclusive, so recovery no longer waits hours. */
+const STALE_TASK_MINUTES = Number(process.env.STALE_TASK_MINUTES) > 0 ? Number(process.env.STALE_TASK_MINUTES) : 5;
+const STALE_TASK_MS = STALE_TASK_MINUTES * 60_000;
+const HEARTBEAT_MS = 30_000;
 const PRIORITY: Record<string, number> = { high: 0, normal: 1, low: 2 };
 
 const running = new Set<Promise<void>>();
@@ -37,10 +44,32 @@ export function abortTask(taskId: string): boolean {
   return true;
 }
 
+/**
+ * Retention housekeeping, run from the tick:
+ *  - approvals: pending rows older than 1 h are expired (restart orphans;
+ *    every live caller times out sooner) and resolved rows older than
+ *    30 days are deleted — see cleanupApprovals in approvals.ts.
+ *  - backups: keep the newest 10, pruned at most once a day per process
+ *    (in-memory guard; several replicas may each prune once a day, which
+ *    is harmless because pruning is idempotent).
+ * Failures only warn: housekeeping must never block schedules or tasks.
+ */
+let lastBackupPruneAt = 0;
+async function retentionCleanup(): Promise<void> {
+  await cleanupApprovals().catch((e) => console.warn("[approvals] cleanup failed:", (e as Error).message));
+  if (Date.now() - lastBackupPruneAt >= 24 * 60 * 60_000) {
+    // Claim the slot before awaiting so concurrent ticks don't double-run;
+    // a failure still waits a day rather than retrying on every tick.
+    lastBackupPruneAt = Date.now();
+    await pruneBackups(10).catch((e) => console.warn("[backup] prune failed:", (e as Error).message));
+  }
+}
+
 export async function schedulerTick(opts: { awaitTasks?: boolean } = {}): Promise<number> {
   const db = getDb();
   // Empty the trash of files past their retention (at most hourly).
   await import("../file-trash").then((m) => m.purgeExpiredHourly()).catch((e) => console.warn("[files] trash purge failed:", (e as Error).message));
+  await retentionCleanup();
   const now = new Date();
   let ran = 0;
 
@@ -94,10 +123,15 @@ export async function schedulerTick(opts: { awaitTasks?: boolean } = {}): Promis
 export async function dispatchTasks(): Promise<number> {
   const db = getDb();
 
-  // Recover tasks orphaned by a crash/restart.
+  // Recover tasks orphaned by a crash/restart: heartbeat stale (or, for
+  // rows claimed before heartbeats, started long ago with no heartbeat).
+  const staleCutoff = new Date(Date.now() - STALE_TASK_MS).toISOString();
   await db.update(tasks)
     .set({ status: "failed", result: "Interrupted (server restarted or timed out).", finishedAt: new Date() })
-    .where(and(eq(tasks.status, "running"), lt(tasks.startedAt, new Date(Date.now() - STALE_TASK_MS))));
+    .where(and(
+      eq(tasks.status, "running"),
+      sql`coalesce(${tasks.heartbeatAt}, ${tasks.startedAt}) < ${staleCutoff}::timestamptz`,
+    ));
 
   const slots = MAX_CONCURRENT_TASKS - running.size;
   if (slots <= 0) return 0;
@@ -128,8 +162,9 @@ export async function dispatchTasks(): Promise<number> {
     if (deps.some((d) => depStatus.get(d) !== "done")) continue;
     if (t.maxConcurrency && (runningByAgent.get(t.agentId) ?? 0) >= t.maxConcurrency) continue;
 
+    const claimedAt = new Date();
     const claimed = await db.update(tasks)
-      .set({ status: "running", startedAt: new Date() })
+      .set({ status: "running", startedAt: claimedAt, heartbeatAt: claimedAt })
       .where(and(eq(tasks.id, t.id), eq(tasks.status, "queued")))
       .returning();
     if (!claimed.length) continue;
@@ -143,6 +178,14 @@ export async function dispatchTasks(): Promise<number> {
 
 async function executeTask(task: typeof tasks.$inferSelect): Promise<void> {
   const db = getDb();
+  // Prove liveness while running so stale recovery (5 min of silence)
+  // never kills a long task; a failed beat only warns, the next one retries.
+  const beat = setInterval(() => {
+    db.update(tasks).set({ heartbeatAt: new Date() })
+      .where(and(eq(tasks.id, task.id), eq(tasks.status, "running")))
+      .catch((e) => console.warn("[scheduler] task heartbeat failed:", (e as Error).message));
+  }, HEARTBEAT_MS);
+  beat.unref?.();
   try {
     const [agent] = await db.select().from(agents).where(eq(agents.id, task.agentId));
     if (!agent) throw new Error("Agent not found");
@@ -178,6 +221,7 @@ async function executeTask(task: typeof tasks.$inferSelect): Promise<void> {
       .set({ status: msg === "Agent run aborted" ? "cancelled" : "failed", result: msg, finishedAt: new Date() })
       .where(and(eq(tasks.id, task.id), eq(tasks.status, "running")));
   } finally {
+    clearInterval(beat);
     controllers.delete(task.id);
   }
 }

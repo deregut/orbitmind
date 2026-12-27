@@ -399,6 +399,24 @@ const MIGRATIONS: Array<{ id: string; statements: string[] }> = [
       `CREATE INDEX IF NOT EXISTS file_versions_file_idx ON file_versions (file_id, version)`,
     ],
   },
+  {
+    // Audit fixes: task heartbeat for stale-run detection, persisted
+    // per-conversation todos, and the two indexes the list/search queries
+    // were missing (conversation recency, keyword-arm bigram overlap).
+    id: "0019_audit_fixes",
+    statements: [
+      `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS heartbeat_at timestamptz`,
+      `CREATE TABLE IF NOT EXISTS todos (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        conversation_id uuid NOT NULL UNIQUE,
+        items jsonb NOT NULL DEFAULT '[]'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )`,
+      `CREATE INDEX IF NOT EXISTS conversations_updated_idx ON conversations (updated_at)`,
+      `CREATE INDEX IF NOT EXISTS kb_chunks_bigrams_idx ON kb_chunks USING gin (bigrams)`,
+    ],
+  },
 ];
 
 export const MIGRATION_IDS = MIGRATIONS.map((m) => m.id);

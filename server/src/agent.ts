@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { getDb } from "./db/client";
+import { getDb, runRaw } from "./db/client";
 import { conversations, messages, projects, agents } from "./db/schema";
 import { and, desc, eq } from "drizzle-orm";
 import { createAdapter, type LLMChunk, type ChatMessage, type ToolCallParam } from "./llm";
@@ -9,13 +9,14 @@ import { loadExposedMCPTools, mcpSession, type ExposedMCPTool } from "./mcp/regi
 import {
   policyFromMode, DEFAULT_POLICY, isPermissionMode, isUnattended, AGENT_DEFAULTS, MAX_STEPS_CAP,
   contextWindowFor,
-  type PermissionPolicy, type Settings, type AgentLimits, type GenerationParams,
+  type PermissionPolicy, type Settings, type AgentLimits, type GenerationParams, type KBConfig,
+  type ModelProviderConfig,
 } from "@orbitmind/shared";
 import { ProviderError } from "./llm/adapters";
 import { requestApproval, requestInteraction, type InteractionRow } from "./approvals";
 import { recordUsage, computeCost, usageDate, assertWithinSpendCap } from "./usage";
 import { searchMemories, saveMemory } from "./memory";
-import { searchKnowledge } from "./kb";
+import { searchKnowledge, effectiveKbConfig } from "./kb";
 
 /**
  * Agent execution loop: drives an LLM through a conversation, lets it call
@@ -116,8 +117,15 @@ export interface AgentTurnOptions {
   depth?: number;
   /** Approval wait for gated tools (ms). */
   approvalTimeoutMs?: number;
-  /** Which default step budget applies when maxSteps is not given. */
+  /** Which default step budget applies when maxSteps is not given. Also
+   *  gates memory auto-extraction: only "chat" runs extract. */
   kind?: "chat" | "task";
+  /**
+   * Inherited tool whitelist (subagents): when set, only these tools are
+   * available, intersected with the agent's own whitelist. "mcp" in the
+   * list allows every MCP tool. Undefined = no inherited restriction.
+   */
+  allowedTools?: string[];
   /**
    * Where the new message attaches in the conversation tree. Omitted: the
    * conversation's active branch leaf. With `regenerate`, the id of the user
@@ -152,6 +160,33 @@ export interface AgentTurnResult {
   provider: string;
   usage: { inputTokens: number; outputTokens: number; cost: number };
   stoppedReason: "completed" | "max_steps" | "spend_cap" | "error";
+}
+
+/**
+ * Effective tool restriction from an agent's own whitelist and an inherited
+ * (parent) one. Either may be null/empty meaning "unrestricted"; the result
+ * is null when unrestricted, else the intersection. "mcp" is a wildcard for
+ * MCP tools, so intersecting ["mcp"] with ["mcp_x_y"] keeps "mcp_x_y".
+ */
+export function intersectAllowedTools(
+  own: string[] | null | undefined,
+  inherited: string[] | null | undefined,
+): string[] | null {
+  const a = own?.filter(Boolean) ?? [];
+  const b = inherited?.filter(Boolean) ?? [];
+  if (!a.length && inherited === undefined) return null;
+  if (!a.length) return [...b];
+  if (inherited === undefined) return [...a];
+  const out = a.filter((t) => b.includes(t));
+  if (a.includes("mcp")) for (const t of b) if (t.startsWith("mcp_") && !out.includes(t)) out.push(t);
+  if (b.includes("mcp")) for (const t of a) if (t.startsWith("mcp_") && !out.includes(t)) out.push(t);
+  return out;
+}
+
+/** Is `name` available under a restriction (null = unrestricted)? */
+export function toolAllowedBy(name: string, restriction: string[] | null): boolean {
+  if (restriction === null) return true;
+  return restriction.includes(name) || (name.startsWith("mcp_") && restriction.includes("mcp"));
 }
 
 interface ToolSpec {
@@ -277,18 +312,41 @@ const isTruncated = (finish: string) => /^(length|max_tokens|MAX_TOKENS)$/i.test
 
 type MsgRow = typeof messages.$inferSelect;
 
-/** Messages on the branch ending at `leafId`, root first. */
+/** Upper bound on branch length loaded for one turn (cycle/runaway guard). */
+export const MAX_BRANCH_MESSAGES = 2000;
+
+const MSG_COLUMNS = `id, conversation_id AS "conversationId", parent_id AS "parentId",
+  branch_root_id AS "branchRootId", role, content, parts, reasoning, hidden,
+  tool_calls AS "toolCalls", model, provider, usage,
+  created_at AS "createdAt", author_agent_id AS "authorAgentId"`;
+
+/**
+ * Messages on the branch ending at `leafId`, root first. Walks the parent
+ * chain with a recursive CTE instead of loading the whole conversation
+ * (which grows without bound across branches); capped at
+ * MAX_BRANCH_MESSAGES and cycle-safe via the seen-path check.
+ */
 export async function loadBranch(conversationId: string, leafId: string | null): Promise<MsgRow[]> {
   if (!leafId) return [];
-  const rows: MsgRow[] = await getDb().select().from(messages).where(eq(messages.conversationId, conversationId));
-  const byId = new Map(rows.map((r) => [r.id, r]));
-  const path: MsgRow[] = [];
-  const seen = new Set<string>();
-  for (let cur = byId.get(leafId); cur && !seen.has(cur.id); cur = cur.parentId ? byId.get(cur.parentId) : undefined) {
-    seen.add(cur.id);
-    path.push(cur);
-  }
-  return path.reverse();
+  const rows = (await runRaw(
+    `WITH RECURSIVE branch AS (
+       SELECT ${MSG_COLUMNS}, 0 AS depth, ARRAY[id] AS seen
+       FROM messages WHERE id = $1 AND conversation_id = $2
+       UNION ALL
+       SELECT m.id, m.conversation_id, m.parent_id, m.branch_root_id, m.role,
+              m.content, m.parts, m.reasoning, m.hidden, m.tool_calls, m.model,
+              m.provider, m.usage, m.created_at, m.author_agent_id,
+              b.depth + 1, b.seen || m.id
+       FROM messages m
+       JOIN branch b ON m.id = b."parentId"
+       WHERE m.conversation_id = $2
+         AND NOT (m.id = ANY(b.seen))
+         AND b.depth < ${MAX_BRANCH_MESSAGES - 1}
+     )
+     SELECT ${MSG_COLUMNS} FROM branch ORDER BY depth DESC LIMIT ${MAX_BRANCH_MESSAGES}`,
+    [leafId, conversationId],
+  )) as MsgRow[];
+  return rows;
 }
 type StoredToolCall = { id?: string; name?: string; arguments?: string; status?: string; thought_signature?: string };
 
@@ -390,10 +448,15 @@ async function memoryPreamble(settings: Settings | null, query: string, ctx: { p
 }
 
 /** Knowledge-base excerpts relevant to the latest message, when the KB is on. */
-async function kbPreamble(settings: Settings | null, query: string, projectId: string | null): Promise<string> {
-  if (settings?.kb?.enabled === false || !query.trim()) return "";
+async function kbPreamble(
+  settings: Settings | null,
+  query: string,
+  projectId: string | null,
+  projectKbConfig?: Partial<KBConfig> | null,
+): Promise<string> {
+  if (!effectiveKbConfig(settings?.kb, projectKbConfig, settings?.kb?.topK ?? 6).enabled || !query.trim()) return "";
   try {
-    const hits = await searchKnowledge(query, projectId, settings?.kb?.topK ?? 6, settings);
+    const hits = await searchKnowledge(query, projectId, settings?.kb?.topK ?? 6, settings, { projectKbConfig });
     if (!hits.length) return "";
     return `\n\nKnowledge base excerpts that may help (cite the file name when you use one; ignore them if irrelevant):\n${hits
       .map((h) => `[${h.filename}]\n${h.content.slice(0, 1200)}`).join("\n---\n")}`;
@@ -401,6 +464,92 @@ async function kbPreamble(settings: Settings | null, query: string, projectId: s
     console.warn("[kb] automatic retrieval failed:", (e as Error).message);
     return "";
   }
+}
+
+/** Format the skill catalogue for the system prompt, capped so a large
+ *  skill library cannot crowd out the conversation. */
+export function formatSkillsList(
+  skills: Array<{ name: string; description?: string }>,
+  maxSkills = 50,
+  maxChars = 4000,
+  total = skills.length,
+): string {
+  const lines: string[] = [];
+  let chars = 0;
+  for (const sk of skills.slice(0, maxSkills)) {
+    const desc = (sk.description ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+    const line = desc ? `- ${sk.name}: ${desc}` : `- ${sk.name}`;
+    if (chars + line.length > maxChars) break;
+    lines.push(line);
+    chars += line.length + 1;
+  }
+  if (!lines.length) return "";
+  const more = total > lines.length ? `\n(and ${total - lines.length} more)` : "";
+  return `\n\nAvailable skills (load one with the skill_load tool when it fits the task):\n${lines.join("\n")}${more}`;
+}
+
+async function skillsPreamble(): Promise<string> {
+  try {
+    // Name + description only (not the full SKILL.md bodies), capped rows.
+    const rows = (await runRaw(
+      `SELECT name, data->>'description' AS description, count(*) OVER () AS total
+       FROM skills ORDER BY name LIMIT 51`,
+    )) as Array<{ name: string; description: string | null; total: number | string }>;
+    return formatSkillsList(
+      rows.map((r) => ({ name: r.name, description: r.description ?? undefined })),
+      50,
+      4000,
+      Number(rows[0]?.total ?? rows.length),
+    );
+  } catch {
+    return "";
+  }
+}
+
+export interface AuxUsageContext {
+  providerId: string;
+  provider?: ModelProviderConfig | null;
+  model: string;
+  conversationId: string;
+  projectId: string | null;
+}
+
+/**
+ * Record usage for an auxiliary LLM call (rolling summary, memory
+ * extraction, compaction) under its own kind. Provider-reported tokens win;
+ * when the adapter reports none, estimate from the prompt/output text so
+ * the call is still visible. Never throws.
+ */
+export async function recordAuxUsage(
+  kind: "summary" | "memory_extract" | "compaction",
+  ctx: AuxUsageContext,
+  chunks: LLMChunk[],
+  inputText: string,
+  outputText: string,
+): Promise<{ inputTokens: number; outputTokens: number; cost: number }> {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  for (const c of chunks) {
+    if (c.type === "usage" && c.usage) {
+      inputTokens += c.usage.inputTokens ?? 0;
+      outputTokens += c.usage.outputTokens ?? 0;
+    }
+  }
+  if (!inputTokens) inputTokens = estimateTokens(inputText);
+  if (!outputTokens) outputTokens = estimateTokens(outputText);
+  const cost = computeCost(ctx.provider, inputTokens, outputTokens);
+  await recordUsage({
+    date: usageDate(),
+    conversationId: ctx.conversationId,
+    projectId: ctx.projectId,
+    kind,
+    provider: ctx.providerId,
+    model: ctx.model,
+    inputTokens,
+    outputTokens,
+    cost,
+  }).catch((e) => console.error("[usage] record failed:", (e as Error).message));
+  return { inputTokens, outputTokens, cost };
 }
 
 /** Summarize messages that fell out of the history window (cached on the
@@ -411,6 +560,7 @@ async function rollingSummary(
   adapter: ReturnType<typeof createAdapter>,
   model: string,
   signal?: AbortSignal,
+  usageCtx?: AuxUsageContext,
 ): Promise<string> {
   const upto = conversation.summaryUpto ? new Date(conversation.summaryUpto).getTime() : 0;
   const fresh = overflow.filter((m) => new Date(m.createdAt).getTime() > upto && (m.role !== "system") && !m.hidden
@@ -425,15 +575,20 @@ async function rollingSummary(
     return `${m.role.toUpperCase()}: ${m.content.slice(0, 2000)}${callText}`;
   };
   const transcript = fresh.map(line).join("\n\n").slice(-40_000);
+  const prompt = `Previous summary:\n${conversation.summary || "(none)"}\n\nNew messages:\n${transcript}`;
   let text = "";
+  const chunks: LLMChunk[] = [];
   try {
+    // Aux call: respect the spend cap, but fail soft (keep the old summary).
+    await assertWithinSpendCap();
     await adapter.chat({
       model,
       system: "You maintain a running summary of a conversation between a user and an autonomous agent. Merge the previous summary with the new messages into a concise summary (max 400 words) that keeps the user's goal, decisions, facts, files created or changed, what the tools found, what is done and what remains, open questions and user preferences. Output only the summary.",
-      messages: [{ role: "user", content: `Previous summary:\n${conversation.summary || "(none)"}\n\nNew messages:\n${transcript}` }],
+      messages: [{ role: "user", content: prompt }],
       maxTokens: 800,
       signal,
-    }, (c) => { if (c.type === "text") text += c.text ?? ""; });
+    }, (c) => { chunks.push(c); if (c.type === "text") text += c.text ?? ""; });
+    if (usageCtx) await recordAuxUsage("summary", usageCtx, chunks, prompt, text);
   } catch (e) {
     console.warn("[agent] summarize failed:", (e as Error).message);
     return conversation.summary ?? "";
@@ -453,15 +608,25 @@ async function extractMemories(
   userText: string,
   answer: string,
   ctx: { projectId: string | null; conversationId: string; scope?: "global" | "project" },
+  usageCtx?: AuxUsageContext,
 ): Promise<void> {
   if (!userText.trim()) return;
+  // Aux call: respect the spend cap, but fail soft (skip extraction).
+  try {
+    await assertWithinSpendCap();
+  } catch {
+    return;
+  }
+  const prompt = `USER: ${userText.slice(0, 4000)}\n\nASSISTANT: ${answer.slice(0, 4000)}`;
   let out = "";
+  const chunks: LLMChunk[] = [];
   await adapter.chat({
     model,
     system: "Extract durable facts worth remembering about the user (preferences, identity, ongoing projects, standing instructions) from this exchange. Ignore one-off requests and anything sensitive (passwords, card numbers). Reply with a JSON array of short strings, or [] if nothing qualifies.",
-    messages: [{ role: "user", content: `USER: ${userText.slice(0, 4000)}\n\nASSISTANT: ${answer.slice(0, 4000)}` }],
+    messages: [{ role: "user", content: prompt }],
     maxTokens: 400,
-  }, (c) => { if (c.type === "text") out += c.text ?? ""; });
+  }, (c) => { chunks.push(c); if (c.type === "text") out += c.text ?? ""; });
+  if (usageCtx) await recordAuxUsage("memory_extract", usageCtx, chunks, prompt, out);
   const m = out.match(/\[[\s\S]*\]/);
   if (!m) return;
   let facts: unknown;
@@ -512,10 +677,15 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   const retrievalCtx = { projectId: conversation.projectId, conversationId: conversation.id };
   const earlyQuery = !opts.regenerate && opts.userInput?.trim() ? opts.userInput : null;
   const memoryP = earlyQuery ? memoryPreamble(settings, earlyQuery, retrievalCtx) : null;
-  const kbP = earlyQuery ? kbPreamble(settings, earlyQuery, conversation.projectId) : null;
+  const kbP = earlyQuery ? kbPreamble(settings, earlyQuery, conversation.projectId, project?.kbConfig as Partial<KBConfig> | null) : null;
 
   // ---- tools ----
-  const allowed = ((agent?.tools as string[]) ?? []).filter(Boolean);
+  // The agent's own whitelist intersected with any inherited (parent)
+  // restriction: a subagent can never use a tool its parent could not.
+  const restriction = intersectAllowedTools(
+    ((agent?.tools as string[]) ?? []).filter(Boolean),
+    opts.allowedTools,
+  );
   let builtins: ToolSpec[] = getToolDefinitions().map((t) => ({
     name: t.name,
     description: t.description,
@@ -523,9 +693,9 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   }));
   if (depth >= MAX_SUBAGENT_DEPTH) builtins = builtins.filter((t) => t.name !== "subagent");
   let mcpTools: ExposedMCPTool[] = await loadExposedMCPTools(new Set(builtins.map((t) => t.name)));
-  if (allowed.length) {
-    builtins = builtins.filter((t) => allowed.includes(t.name));
-    mcpTools = mcpTools.filter((t) => allowed.includes(t.name) || allowed.includes("mcp"));
+  if (restriction !== null) {
+    builtins = builtins.filter((t) => toolAllowedBy(t.name, restriction));
+    mcpTools = mcpTools.filter((t) => toolAllowedBy(t.name, restriction));
   }
   const toolDefs: ToolSpec[] = [...builtins, ...mcpTools];
   const mcpByName = new Map(mcpTools.map((t) => [t.name, t]));
@@ -602,6 +772,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
         projectId: conversation.projectId,
         policy,
         depth: depth + 1,
+        // Inherit this run's effective whitelist (undefined = unrestricted).
+        allowedTools: restriction ?? undefined,
         model: `${providerId}:${model}`,
         signal: opts.signal,
         approvalTimeoutMs: opts.approvalTimeoutMs,
@@ -656,15 +828,24 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   const history = toChatHistory(branch.slice(-historyLimit));
   if (!history.length) throw new Error("Nothing to respond to: send a message first.");
   const lastUserText = [...fullBranch].reverse().find((m) => m.role === "user")?.content ?? "";
+  const auxUsage: AuxUsageContext = {
+    providerId,
+    provider: resolved?.provider ?? null,
+    model,
+    conversationId: conversation.id,
+    projectId: conversation.projectId,
+  };
   const summaryP: Promise<string> = branch.length > historyLimit
     ? (settings?.memory?.autoSummarize
-      ? rollingSummary(conversation, branch.slice(0, -historyLimit), adapter, model, opts.signal)
+      ? rollingSummary(conversation, branch.slice(0, -historyLimit), adapter, model, opts.signal, auxUsage)
       : Promise.resolve(conversation.summary ?? ""))
     : Promise.resolve("");
-  const [memoryText, kbText, summary] = await Promise.all([
+  const [memoryText, kbText, summary, skillsText] = await Promise.all([
     (memoryP ?? memoryPreamble(settings, lastUserText, retrievalCtx)).catch(() => ""),
-    (kbP ?? kbPreamble(settings, lastUserText, conversation.projectId)).catch(() => ""),
+    (kbP ?? kbPreamble(settings, lastUserText, conversation.projectId, project?.kbConfig as Partial<KBConfig> | null)).catch(() => ""),
     summaryP,
+    // Skill discovery only matters when the model can actually load one.
+    toolDefs.some((t) => t.name === "skill_load") ? skillsPreamble() : Promise.resolve(""),
   ]);
   // Behaviour: the agent's own prompt (or the default identity), then the
   // standing rules from Settings, then the project's instructions. Each
@@ -676,6 +857,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   const sysPrompt = sections.join("\n\n")
     + (unattended ? "\n\nYou are running unattended (no human is watching). Do not wait for confirmation: make reasonable decisions, note your assumptions, and carry the task through to the end." : "")
     + (summary ? `\n\nSummary of earlier conversation:\n${summary}` : "")
+    + skillsText
     + memoryText
     + kbText;
 
@@ -771,7 +953,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     }
   };
 
-  const account = async (chunks: LLMChunk[]) => {
+  const account = async (chunks: LLMChunk[], kind: string = "llm") => {
     const stepUsage = { inputTokens: 0, outputTokens: 0 };
     for (const c of chunks) {
       if (c.type === "usage" && c.usage) {
@@ -788,7 +970,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
       date: usageDate(),
       conversationId: conversation.id,
       projectId: conversation.projectId,
-      kind: "llm",
+      kind,
       provider: providerId,
       model,
       ...stepUsage,
@@ -807,6 +989,12 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   async function compactNow(keepIdx: number, reason: "threshold" | "overflow", keepFromId?: string | null): Promise<boolean> {
     const cut = safeCut(lm, keepIdx);
     if (cut < 2) return false;
+    // Aux call: respect the spend cap, but fail soft (caller trims instead).
+    try {
+      await assertWithinSpendCap();
+    } catch {
+      return false;
+    }
     const before = promptTokens();
     const old = lm.slice(0, cut);
     let text = "";
@@ -820,7 +1008,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     }, (c) => { chunks.push(c); if (c.type === "text") text += c.text ?? ""; });
     text = text.trim();
     if (!text) return false;
-    const usage = await account(chunks);
+    const usage = await account(chunks, "compaction");
     const request = lastUserText.trim() ? `Current user request (verbatim):\n${lastUserText.slice(0, 4000)}\n\n` : "";
     const content = `${request}${text}`;
     lm.splice(0, cut, { role: "user", content: `[Summary of the earlier part of this conversation; the details were compacted to save context]\n${content}` });
@@ -1011,10 +1199,12 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
 
   await db.update(conversations).set({ updatedAt: new Date(), activeLeafId: lastId }).where(eq(conversations.id, conversation.id));
 
-  if (stoppedReason === "completed" && depth === 0 && settings?.memory?.enabled && settings.memory.autoExtract) {
+  // Only real chats feed auto-extraction: task/scheduler/A2A/subagent runs
+  // (kind "task" or unset) must not write memories from their prompts.
+  if (stoppedReason === "completed" && depth === 0 && opts.kind === "chat" && settings?.memory?.enabled && settings.memory.autoExtract) {
     const scopeSetting = settings.memory.extractScope ?? "auto";
     const scope = scopeSetting === "global" || !conversation.projectId ? "global" : "project";
-    if (!(scopeSetting === "project" && !conversation.projectId)) extractMemories(adapter, model, lastUserText, finalText, { projectId: conversation.projectId, conversationId: conversation.id, scope })
+    if (!(scopeSetting === "project" && !conversation.projectId)) extractMemories(adapter, model, lastUserText, finalText, { projectId: conversation.projectId, conversationId: conversation.id, scope }, auxUsage)
       .catch((e) => console.warn("[memory] auto-extract failed:", (e as Error).message));
   }
 
@@ -1032,6 +1222,8 @@ export async function runSubagentTask(
     projectId: string | null;
     policy: PermissionPolicy;
     depth: number;
+    /** Parent run's effective tool whitelist; the subagent inherits it. */
+    allowedTools?: string[];
     model?: string;
     signal?: AbortSignal;
     approvalTimeoutMs?: number;
@@ -1053,6 +1245,8 @@ export async function runSubagentTask(
       userInput: task,
       maxSteps: clampSteps(maxSteps, AGENT_DEFAULTS.subagentMaxSteps),
       depth: parent.depth,
+      kind: "task",
+      allowedTools: parent.allowedTools,
       signal: parent.signal,
       approvalTimeoutMs: parent.approvalTimeoutMs,
       onEvent: (e) => { if (e.type === "interaction") parent.onInteraction?.(e.interaction); },

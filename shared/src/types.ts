@@ -145,6 +145,8 @@ export interface Project {
   defaultPermissionMode?: PermissionMode; // legacy
   permission?: PermissionPolicy;
   filesRoot?: string;
+  /** Per-project knowledge-base override: when set, its enabled/global/topK
+   *  win over the global Settings kb values for chats in this project. */
   kbConfig?: KBConfig;
   createdAt: number;
 }
@@ -174,7 +176,9 @@ export interface FileVersionInfo {
 // ---------- Knowledge base ----------
 export interface KBConfig {
   enabled: boolean;
-  global: boolean; // global vs project-scoped
+  /** Include global (project-less) documents in search. false = inside a
+   *  project, only that project's own documents are searched. */
+  global: boolean;
   topK: number;
   useReranker?: boolean;
   rerankerProvider?: "jina" | "cohere" | "voyage";
@@ -493,6 +497,8 @@ export interface Settings {
   agent?: AgentLimits;
   /** Deleted files wait in the trash this many days (0 = delete at once). */
   files?: { trashDays?: number };
+  /** UI language code (e.g. "en"). Resolved against the i18n registry at
+   *  startup; unknown codes fall back to English. Only "en" ships today. */
   locale: string;
   search?: SearchConfig;
   embedding?: EmbeddingConfig;

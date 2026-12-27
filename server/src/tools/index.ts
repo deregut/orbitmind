@@ -14,16 +14,16 @@ import { runQuickJS } from "./code";
 import { safeFetch, assertSafeUrl } from "../ssrf";
 import { resolveSecret, redactSecrets } from "../vault";
 import { getDb } from "../db/client";
-import { memories, skillsTable, files as filesTable, fileVersions, projects as projectsTable } from "../db/schema";
+import { memories, skillsTable, files as filesTable, fileVersions, projects as projectsTable, todos } from "../db/schema";
 import { and, eq, isNull } from "drizzle-orm";
 import { clientForId } from "../mcp/registry";
-import { searchKnowledge } from "../kb";
-import { saveMemory, searchMemories, reembedMemory, SCOPES, type Scope } from "../memory";
+import { searchKnowledge, effectiveKbConfig } from "../kb";
+import type { KBConfig } from "@orbitmind/shared";
+import { saveMemory, searchMemories, reembedMemory, memoryVisibleTo, SCOPES, type Scope } from "../memory";
 import { loadSettings } from "../llm/config";
 import { effectiveRerank, rerankDocuments } from "../llm/rerank";
 import { embed } from "../providers/embedding";
 import { generateImage } from "../providers/image";
-import { resolveSecretInternal } from "../vault";
 import { runPythonOnServer, serverPythonAvailable, type PythonResult } from "./python";
 
 export interface ToolContext {
@@ -164,8 +164,11 @@ const handlers: Record<string, ToolHandler> = {
     const query = str(input.query).trim();
     if (!query) return "Empty query.";
     const settings = await loadSettings();
-    if (settings?.kb && settings.kb.enabled === false) return "The knowledge base is disabled in Settings.";
-    const hits = await searchKnowledge(query, ctx.projectId ?? null, num(input.top_k, 6, 1, 20), settings);
+    const projectKbConfig = await projectKbConfigFor(ctx.projectId);
+    if (!effectiveKbConfig(settings?.kb, projectKbConfig, 6).enabled) {
+      return "The knowledge base is disabled for this project or in Settings.";
+    }
+    const hits = await searchKnowledge(query, ctx.projectId ?? null, num(input.top_k, 6, 1, 20), settings, { projectKbConfig });
     if (hits.length === 0) return "No knowledge base matches.";
     return hits.map((r, i) => `${i + 1}. [${r.filename}] ${r.content.slice(0, 600)}`).join("\n");
   },
@@ -180,17 +183,24 @@ const handlers: Record<string, ToolHandler> = {
     const id = await saveMemory({ content: str(input.content), scope, projectId: ctx.projectId, conversationId: ctx.conversationId });
     return `Memory saved (${id}).`;
   },
-  memory_update: async (input) => {
+  memory_update: async (input, ctx) => {
     const id = str(input.id);
     const content = str(input.content).trim();
     if (!id || !content) return "memory_update requires id and content.";
+    // Same visibility rule as recall: a memory outside this project /
+    // conversation is reported as not found, never edited by id alone.
+    const [existing] = await getDb().select().from(memories).where(eq(memories.id, id));
+    if (!existing || !memoryVisibleTo(existing, ctx)) return `Memory not found: ${id}`;
     const rows = await getDb().update(memories).set({ content, updatedAt: new Date() }).where(eq(memories.id, id)).returning({ id: memories.id });
     if (!rows.length) return `Memory not found: ${id}`;
     await reembedMemory(id, content).catch(() => {});
     return "Memory updated.";
   },
-  memory_delete: async (input) => {
-    const rows = await getDb().delete(memories).where(eq(memories.id, str(input.id))).returning({ id: memories.id });
+  memory_delete: async (input, ctx) => {
+    const id = str(input.id);
+    const [existing] = await getDb().select().from(memories).where(eq(memories.id, id));
+    if (!existing || !memoryVisibleTo(existing, ctx)) return "Memory not found.";
+    const rows = await getDb().delete(memories).where(eq(memories.id, id)).returning({ id: memories.id });
     return rows.length ? "Memory deleted." : "Memory not found.";
   },
 
@@ -291,15 +301,32 @@ const handlers: Record<string, ToolHandler> = {
     const steps = input.maxSteps === undefined || input.maxSteps === null ? undefined : num(input.maxSteps, 20, 1, 200);
     return ctx.runSubagent(str(input.task), steps);
   },
-  todo: async (input) => {
-    const items = Array.isArray(input.items) ? (input.items as Array<Record<string, unknown>>) : [];
-    // Accept common shapes models produce (content/text/title, status/done).
-    return items.map((i) => {
-      const text = str(i.content ?? i.text ?? i.title ?? i.task);
-      const done = i.status === "done" || i.status === "completed" || i.done === true;
-      const mark = done ? "x" : i.status === "in_progress" ? "~" : " ";
-      return `- [${mark}] ${text}`;
-    }).join("\n") || "(no items)";
+  todo: async (input, ctx) => {
+    const raw = Array.isArray(input.items) ? (input.items as Array<Record<string, unknown>>) : [];
+    // Accept common shapes models produce (content/text/title, status/done),
+    // and normalize to one stored shape.
+    const items = raw.map((i) => ({
+      content: str(i.content ?? i.text ?? i.title ?? i.task),
+      status: i.status === "done" || i.status === "completed" || i.done === true
+        ? "done"
+        : i.status === "in_progress" ? "in_progress" : "pending",
+    })).filter((i) => i.content.trim());
+    const rendered = items.map((i) =>
+      `- [${i.status === "done" ? "x" : i.status === "in_progress" ? "~" : " "}] ${i.content}`,
+    ).join("\n") || "(no items)";
+    if (!ctx.conversationId) {
+      return `${rendered}\n(not saved: no conversation in this run)`;
+    }
+    // Persist per conversation (upsert on the unique conversation_id) and
+    // return what was actually stored.
+    const [row] = await getDb().insert(todos)
+      .values({ conversationId: ctx.conversationId, items, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: todos.conversationId, set: { items, updatedAt: new Date() } })
+      .returning({ items: todos.items });
+    const stored = (row?.items as Array<{ content: string; status: string }> | undefined) ?? items;
+    return stored.map((i) =>
+      `- [${i.status === "done" ? "x" : i.status === "in_progress" ? "~" : " "}] ${i.content}`,
+    ).join("\n") || "(no items)";
   },
   ask_user: async (input, ctx) => {
     if (!ctx.askUser) return "ask_user is unavailable in this run; proceed with your best judgment and state your assumptions.";
@@ -371,6 +398,14 @@ export async function runTool(
   } catch (e) {
     return { ok: false, output: (e as Error).message };
   }
+}
+
+/** The project's own KB config (enabled/global/topK overrides), if any. */
+async function projectKbConfigFor(projectId?: string | null): Promise<Partial<KBConfig> | null> {
+  if (!projectId) return null;
+  const [p] = await getDb().select({ kbConfig: projectsTable.kbConfig }).from(projectsTable)
+    .where(eq(projectsTable.id, projectId));
+  return (p?.kbConfig as Partial<KBConfig> | null) ?? null;
 }
 
 async function projectFilesRoot(projectId: string): Promise<string | null> {

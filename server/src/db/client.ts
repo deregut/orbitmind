@@ -1,4 +1,5 @@
 import { neon } from "@neondatabase/serverless";
+import type { BatchItem } from "drizzle-orm/batch";
 import { drizzle, type NeonHttpDatabase } from "drizzle-orm/neon-http";
 import { drizzle as pgDrizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
@@ -59,9 +60,54 @@ export function supportsTransactions(): boolean {
   return driver === "pg";
 }
 
-/** Run `fn` in a transaction where the driver supports it (node-postgres);
- *  the Neon HTTP driver has no interactive transactions, so `fn` runs on the
- *  plain connection there. */
+/** Which driver the singleton connection uses ("neon" HTTP or "pg" pool). */
+export function dbDriver(): "neon" | "pg" {
+  getDb();
+  return driver!;
+}
+
+/** A drizzle query that can join an atomic batch (insert/update/delete). */
+export type BatchQuery = BatchItem<"pg">;
+
+/**
+ * Run a set of pre-built queries atomically on either driver.
+ *
+ * `build` receives the handle to build queries from: the transaction on
+ * node-postgres, the plain db on Neon. On Neon the queries go through
+ * drizzle's `db.batch(...)`, which submits them as ONE non-interactive
+ * Postgres transaction over HTTP — either every query lands or none does.
+ * On node-postgres they run sequentially inside one interactive transaction.
+ *
+ * The queries must be independent of each other's results (no reading a
+ * value written by an earlier query in the same batch); that is the price
+ * of atomicity on the Neon HTTP driver. For read-modify-write logic that
+ * needs intermediate results, see withTransaction — but note its Neon
+ * caveat.
+ */
+export async function runAtomicBatch(build: (db: Db) => BatchQuery[]): Promise<void> {
+  const db = getDb();
+  if (driver === "pg") {
+    await (db as unknown as { transaction: (f: (tx: Db) => Promise<void>) => Promise<void> }).transaction(async (tx) => {
+      for (const q of build(tx)) await (q as unknown as PromiseLike<unknown>);
+    });
+    return;
+  }
+  const queries = build(db);
+  if (queries.length === 0) return;
+  await db.batch(queries as [BatchQuery, ...BatchQuery[]]);
+}
+
+/**
+ * Run `fn` in a transaction where the driver supports it (node-postgres).
+ *
+ * WARNING: the Neon HTTP driver has no interactive transactions, so on Neon
+ * `fn` runs on the plain connection and its statements commit one by one —
+ * a failure partway leaves the earlier statements applied. Do NOT use this
+ * for multi-statement writes that must be all-or-nothing (backup restore
+ * was exactly that bug); use runAtomicBatch for those. This helper remains
+ * for logic that needs intermediate results and tolerates partial
+ * application on Neon.
+ */
 export async function withTransaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
   const db = getDb();
   if (driver !== "pg") return fn(db);

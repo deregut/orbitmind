@@ -44,8 +44,20 @@ const RRF_K = 60;
  * A chunk found by either arm is a candidate; score = Σ 1/(k + rank).
  * Scope: global chunks plus the project's own when a project is given.
  */
-export async function hybridSearch(p: HybridSearchParams): Promise<KBSearchResult[]> {
-  const db = getDb();
+/**
+ * Build the hybrid-search SQL and its positional params. Split out of
+ * hybridSearch so the query shape is unit-testable without a database.
+ *
+ * The vector arm selects candidates in an inner query ordered directly by
+ * the cosine distance with a LIMIT — that is the only shape the
+ * per-dimension partial HNSW index can serve. Ranking with row_number()
+ * happens over that limited set. (Ranking first and limiting after, as
+ * before, forced a window over every chunk and never used the index.)
+ * The scope filter stays inside the inner query, so scope semantics are
+ * unchanged; note HNSW applies it as a post-filter, so a narrow scope can
+ * return fewer than `limit` vector candidates.
+ */
+export function buildHybridQuery(p: HybridSearchParams): { sql: string; params: unknown[] } {
   const topK = Math.max(1, Math.min(p.topK, 50));
   const limit = Math.max(topK, Math.min(p.limit ?? topK * 4, 200));
   const dim = p.embedding.length;
@@ -63,12 +75,17 @@ export async function hybridSearch(p: HybridSearchParams): Promise<KBSearchResul
     const v = `$${params.length}`;
     params.push(dim);
     const d = `$${params.length}`;
+    const distance = `c.embedding_vector${castDim} <=> ${v}${castDim || "::vector"}`;
     vectorCte = `vec AS (
-      SELECT c.id, row_number() OVER (ORDER BY c.embedding_vector${castDim} <=> ${v}::vector${castDim}) AS r
-      FROM kb_chunks c
-      WHERE c.embedding_dim = ${d} AND c.embedding_vector IS NOT NULL AND ${scope}
-      ORDER BY r
-      LIMIT $3
+      SELECT nearest.id,
+             row_number() OVER (ORDER BY nearest.dist) AS r
+      FROM (
+        SELECT c.id, ${distance} AS dist
+        FROM kb_chunks c
+        WHERE c.embedding_dim = ${d} AND c.embedding_vector IS NOT NULL AND ${scope}
+        ORDER BY ${distance}
+        LIMIT $3
+      ) nearest
     )`;
   }
 
@@ -96,6 +113,12 @@ export async function hybridSearch(p: HybridSearchParams): Promise<KBSearchResul
     ORDER BY (f.vs + f.ts) DESC
     LIMIT ${topK}
   `;
+  return { sql, params };
+}
+
+export async function hybridSearch(p: HybridSearchParams): Promise<KBSearchResult[]> {
+  const db = getDb();
+  const { sql, params } = buildHybridQuery(p);
 
   const rows = (await db.$client(sql, params)) as Array<{
     chunkId: string; documentId: string; content: string; rrfVector: number | string; rrfText: number | string;

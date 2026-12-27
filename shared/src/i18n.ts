@@ -1,8 +1,16 @@
-// Key-based i18n catalog. English is the launch locale. Adding a locale means
-// adding one file to the registry — no other source changes required.
-// No UI string is hardcoded in components; all flow through t().
+// Key-based i18n catalog. English ("en") is the only bundle shipped today,
+// but the registry is built for more: adding a language means adding its
+// bundle (and display label) to LOCALES below — no component changes, since
+// every UI string flows through t(). The persisted settings.locale value is
+// resolved against the registry with resolveLocale(), which falls back to
+// English for unknown or unshipped codes, so stored values stay valid as
+// languages are added.
 
-export type Locale = "en";
+/** A locale code (e.g. "en", later "zh-Hant"). Open string on purpose: the
+ *  registry, not this type, decides which codes are actually available. */
+export type Locale = string;
+
+export const DEFAULT_LOCALE: Locale = "en";
 
 export interface LocaleBundle {
   [key: string]: string;
@@ -452,18 +460,61 @@ const en: LocaleBundle = {
   "settings.test": "Test",
   "settings.typeAuto": "API format: auto",
   "settings.warningPct": "Warn at %",
+  "settings.language": "Language",
+  "settings.languageHint": "Only English is available for now; more languages can be added later. Saved with Settings.",
+  "settings.pricingHint": "Optional. Leave empty or 0 for unpriced: usage then counts tokens only, and the spend cap cannot price this provider.",
+  "settings.currentPassword": "Current password",
+  "settings.newPassword": "New password",
+  "settings.passwordChanged": "Password changed. Other sessions have been signed out.",
+  "settings.changePasswordHint": "At least 10 characters. Changing it signs out every other session.",
+  "settings.kbGlobal": "Include global documents",
+  "settings.kbGlobalHint": "On: search covers global documents plus the current project's. Off: inside a project only that project's documents are searched.",
 };
 
-const BUNDLES: Record<Locale, LocaleBundle> = { en };
-
-export function registerLocale(locale: Locale, bundle: LocaleBundle): void {
-  BUNDLES[locale] = { ...BUNDLES[locale], ...bundle };
+interface LocaleEntry {
+  /** Display name shown in the language selector (in that language). */
+  label: string;
+  bundle: LocaleBundle;
 }
 
-let currentLocale: Locale = "en";
+/** Language registry: locale code → label + string bundle. Add a language
+ *  by adding one entry here (missing keys fall back to English in t()). */
+const LOCALES: Record<Locale, LocaleEntry> = {
+  en: { label: "English", bundle: en },
+};
 
-export function setLocale(locale: Locale): void {
-  currentLocale = locale;
+/** Locales the UI can offer right now, in registry order. */
+export function availableLocales(): Array<{ code: Locale; label: string }> {
+  return Object.entries(LOCALES).map(([code, entry]) => ({ code, label: entry.label }));
+}
+
+/** Map a stored/requested locale to one that actually has a bundle:
+ *  exact match, then the base language ("en-US" → "en"), else English. */
+export function resolveLocale(locale?: string | null): Locale {
+  if (!locale) return DEFAULT_LOCALE;
+  if (LOCALES[locale]) return locale;
+  const base = locale.split(/[-_]/)[0]!.toLowerCase();
+  if (LOCALES[base]) return base;
+  return DEFAULT_LOCALE;
+}
+
+/** Register (or extend) a locale bundle at runtime, e.g. from a lazily
+ *  loaded language pack. */
+export function registerLocale(locale: Locale, bundle: LocaleBundle, label?: string): void {
+  const existing = LOCALES[locale];
+  LOCALES[locale] = {
+    label: label ?? existing?.label ?? locale,
+    bundle: { ...existing?.bundle, ...bundle },
+  };
+}
+
+let currentLocale: Locale = DEFAULT_LOCALE;
+
+/** Set the active locale; unknown codes resolve to English. Returns the
+ *  locale actually in effect. */
+export function setLocale(locale?: string | null): Locale {
+  currentLocale = resolveLocale(locale);
+  return currentLocale;
 }
 
 export function getLocale(): Locale {
@@ -471,8 +522,8 @@ export function getLocale(): Locale {
 }
 
 export function t(key: string, vars?: Record<string, string | number>): string {
-  const bundle = BUNDLES[currentLocale];
-  let s = bundle?.[key] ?? (BUNDLES.en[key] as string | undefined) ?? key;
+  const bundle = LOCALES[currentLocale]?.bundle;
+  let s = bundle?.[key] ?? LOCALES[DEFAULT_LOCALE]!.bundle[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
       s = s.replace(new RegExp(`\\{${k}\\}`, "g"), String(v));

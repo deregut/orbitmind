@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, like } from "drizzle-orm";
 import { getDb } from "./db/client";
 import { agents, conversations, groupChatMessages, groupChats } from "./db/schema";
 import { runAgentTurn, type AgentEvent } from "./agent";
@@ -39,9 +39,15 @@ function mentioned(text: string, list: AgentRow[]): AgentRow[] {
   return list.filter((a) => lower.includes(`@${a.name.toLowerCase()}`));
 }
 
+/** Title prefix shared by a group chat's hidden backing conversations
+ *  (one per participating agent: `group:<chatId>:<agentId>`). */
+export function groupBackingTitlePrefix(chatId: string): string {
+  return `group:${chatId}:`;
+}
+
 async function backingConversation(chatId: string, agent: AgentRow): Promise<string> {
   const db = getDb();
-  const title = `group:${chatId}:${agent.id}`;
+  const title = `${groupBackingTitlePrefix(chatId)}${agent.id}`;
   const [existing] = await db.select({ id: conversations.id }).from(conversations)
     .where(and(eq(conversations.title, title), eq(conversations.agentId, agent.id)));
   if (existing) return existing.id;
@@ -140,4 +146,16 @@ export async function postGroupMessage(
   }
   emit({ type: "done" });
   return created;
+}
+
+/**
+ * Delete a group chat together with its hidden backing conversations
+ * (their messages cascade via FK). The group messages themselves cascade
+ * from the group_chats row. The chat id is a uuid, so it contains no LIKE
+ * wildcards and the title prefix match is exact.
+ */
+export async function deleteGroupChat(chatId: string): Promise<void> {
+  const db = getDb();
+  await db.delete(conversations).where(like(conversations.title, `${groupBackingTitlePrefix(chatId)}%`));
+  await db.delete(groupChats).where(eq(groupChats.id, chatId));
 }

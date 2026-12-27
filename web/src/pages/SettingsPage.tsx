@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "../lib/client";
-import { t } from "../lib/i18n";
+import { t, applyLocale, availableLocales, resolveLocale } from "../lib/i18n";
 import { Button } from "../components/ui/button";
 import { Card, CardHeader } from "../components/ui/card";
 import { Input, Textarea } from "../components/ui/input";
@@ -19,6 +19,8 @@ interface ProviderConfig {
   hasKey?: boolean;
   /** New key typed in the form; sent once, never returned. */
   apiKey?: string;
+  /** USD per 1M tokens; absent (or both 0) = unpriced. */
+  pricing?: { input: number; output: number };
   enabled: boolean;
   [k: string]: unknown;
 }
@@ -115,14 +117,25 @@ export function SettingsPage() {
     setStatus("");
     try {
       await api.put("/api/settings", {
-        models: s.models.map((p) => ({ ...p, baseUrl: p.baseUrl || undefined, keyRef: p.keyRef || undefined, apiKey: p.apiKey || undefined, models: modelsOf(p) })),
+        models: s.models.map((p) => ({
+          ...p,
+          baseUrl: p.baseUrl || undefined,
+          keyRef: p.keyRef || undefined,
+          apiKey: p.apiKey || undefined,
+          // Both rates 0/empty means unpriced: store no pricing at all.
+          pricing: p.pricing && (p.pricing.input > 0 || p.pricing.output > 0)
+            ? { input: Math.max(0, p.pricing.input || 0), output: Math.max(0, p.pricing.output || 0) }
+            : undefined,
+          models: modelsOf(p),
+        })),
         defaultModel: s.defaultModel,
         permissionMode: s.permissionMode ?? "ask",
         kb: s.kb,
         memory: s.memory,
         spendCap: s.spendCap,
         agent: s.agent ?? {},
-        locale: s.locale ?? "en",
+        files: s.files,
+        locale: resolveLocale(s.locale),
         search: clean(s.search),
         embedding: clean(s.embedding),
         rerank: clean(s.rerank),
@@ -181,7 +194,14 @@ export function SettingsPage() {
             <PermissionSelect inherit={false} value={s.permissionMode ?? "ask"}
               onChange={(v) => { if (v !== "root" || window.confirm(t("perm.rootConfirm"))) up({ permissionMode: v }); }} />
           </Field>
+          <Field label={t("settings.language")}>
+            <Select className="w-full" value={resolveLocale(s.locale)}
+              onChange={(e) => { up({ locale: e.target.value }); applyLocale(e.target.value); }}>
+              {availableLocales().map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
+            </Select>
+          </Field>
         </div>
+        <p className="mt-2 text-xs text-slate-500">{t("settings.languageHint")}</p>
       </Card>
 
       <Card>
@@ -246,10 +266,21 @@ export function SettingsPage() {
 
               </div>
               <ModelPicker provider={p} enabled={modelsOf(p)} onChange={(models) => setModel(i, { models, defaultModel: undefined })} />
-              <Field label={t("settings.contextWindow")}>
-                <Input type="number" min={1024} placeholder={t("settings.contextWindowPh")} value={(p.contextWindow as number | undefined) ?? ""}
-                  onChange={(e) => setModel(i, { contextWindow: e.target.value === "" ? undefined : Math.max(1024, Math.floor(Number(e.target.value)) || 1024) })} />
-              </Field>
+              <div className="grid md:grid-cols-3 gap-2">
+                <Field label={t("settings.contextWindow")}>
+                  <Input type="number" min={1024} placeholder={t("settings.contextWindowPh")} value={(p.contextWindow as number | undefined) ?? ""}
+                    onChange={(e) => setModel(i, { contextWindow: e.target.value === "" ? undefined : Math.max(1024, Math.floor(Number(e.target.value)) || 1024) })} />
+                </Field>
+                <Field label={t("settings.priceIn")}>
+                  <Input type="number" min={0} step="any" placeholder="0" value={p.pricing?.input ?? ""}
+                    onChange={(e) => setModel(i, { pricing: { input: Math.max(0, Number(e.target.value) || 0), output: p.pricing?.output ?? 0 } })} />
+                </Field>
+                <Field label={t("settings.priceOut")}>
+                  <Input type="number" min={0} step="any" placeholder="0" value={p.pricing?.output ?? ""}
+                    onChange={(e) => setModel(i, { pricing: { input: p.pricing?.input ?? 0, output: Math.max(0, Number(e.target.value) || 0) } })} />
+                </Field>
+              </div>
+              <p className="text-xs text-slate-500">{t("settings.pricingHint")}</p>
               <div className="flex items-center gap-3">
                 <label className="flex items-center gap-1 text-xs text-slate-400">
                   <input type="checkbox" checked={p.enabled} onChange={(e) => setModel(i, { enabled: e.target.checked })} /> {t("settings.enabled")}
@@ -297,10 +328,12 @@ export function SettingsPage() {
         <CardHeader>{t("settings.kb")}</CardHeader>
         <div className="grid md:grid-cols-4 gap-3 items-end">
           <Check label={t("settings.enabled")} checked={s.kb!.enabled} onChange={(v) => up({ kb: { ...s.kb!, enabled: v } })} />
+          <Check label={t("settings.kbGlobal")} checked={s.kb!.global} onChange={(v) => up({ kb: { ...s.kb!, global: v } })} />
           <Field label="Top K"><Input type="number" min={1} max={50} value={s.kb!.topK} onChange={(e) => up({ kb: { ...s.kb!, topK: Number(e.target.value) || 6 } })} /></Field>
           <Field label={t("settings.chunkSize")}><Input type="number" min={100} max={8000} value={s.kb!.chunkSize ?? 800} onChange={(e) => up({ kb: { ...s.kb!, chunkSize: Number(e.target.value) || 800 } })} /></Field>
           <Field label={t("settings.chunkOverlap")}><Input type="number" min={0} max={2000} value={s.kb!.chunkOverlap ?? 120} onChange={(e) => up({ kb: { ...s.kb!, chunkOverlap: Number(e.target.value) || 0 } })} /></Field>
         </div>
+        <p className="mt-2 text-xs text-slate-500">{t("settings.kbGlobalHint")}</p>
       </Card>
 
       <Card>
@@ -337,7 +370,63 @@ export function SettingsPage() {
         </div>
         <p className="mt-2 text-xs text-slate-500">{t("settings.spendCapHint")}</p>
       </Card>
+
+      <ChangePasswordCard />
     </div>
+  );
+}
+
+/** Owner password change (POST /api/auth/password). Independent of the
+ *  Settings Save button; the server re-issues this session's cookie and
+ *  invalidates every other session. */
+function ChangePasswordCard() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState(false);
+
+  const submit = async () => {
+    setError(""); setDone(false);
+    if (!current) return setError(t("auth.require"));
+    if (next.length < 10) return setError(t("auth.passwordTooShort"));
+    if (next !== confirm) return setError(t("auth.passwordsMismatch"));
+    setBusy(true);
+    try {
+      await api.post("/api/auth/password", { current, next });
+      setCurrent(""); setNext(""); setConfirm("");
+      setDone(true);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>{t("settings.changePassword")}</CardHeader>
+      <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+        <div className="grid md:grid-cols-3 gap-3">
+          <Field label={t("settings.currentPassword")}>
+            <Input type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+          </Field>
+          <Field label={t("settings.newPassword")}>
+            <Input type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} />
+          </Field>
+          <Field label={t("auth.confirmPassword")}>
+            <Input type="password" autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+          </Field>
+        </div>
+        <p className="text-xs text-slate-500">{t("settings.changePasswordHint")}</p>
+        {error && <p className="text-sm text-red-400">{error}</p>}
+        {done && <p className="text-sm text-green-400">{t("settings.passwordChanged")}</p>}
+        <Button variant="accent" type="submit" loading={busy} disabled={!current || !next || !confirm}>
+          {t("settings.changePassword")}
+        </Button>
+      </form>
+    </Card>
   );
 }
 
