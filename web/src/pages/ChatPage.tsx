@@ -511,7 +511,7 @@ const TurnView = memo(function TurnView({ turn, tree, busy, onRegenerate, onEdit
   if (turn.kind === "user") {
     const m = turn.head;
     return (
-      <div className="flex flex-col items-end gap-1 group">
+      <div className="turn-cv flex flex-col items-end gap-1 group">
         {editing ? (
           <div className="w-full max-w-[85%] space-y-2">
             <Textarea rows={4} value={draft} onChange={(e) => setDraft(e.target.value)} />
@@ -541,7 +541,7 @@ const TurnView = memo(function TurnView({ turn, tree, busy, onRegenerate, onEdit
   const summaries = turn.messages.filter((m) => m.role === "summary");
   const u = turnUsage(turn.messages);
   return (
-    <div className="flex flex-col items-start gap-1 group">
+    <div className="turn-cv flex flex-col items-start gap-1 group">
       <div className="max-w-[90%] w-full bg-ink-900 border border-ink-700 rounded-xl px-4 py-2.5 space-y-2">
         {summaries.map((m) => {
           const meta = m.parts?.find((p) => p.type === "meta");
@@ -669,7 +669,11 @@ function StreamingMarkdown({ text }: { text: string }) {
   );
 }
 
-/** Sanitized Markdown; while streaming, re-render at most every 120 ms. */
+/**
+ * Sanitized Markdown; while streaming, re-render at most every 120 ms —
+ * except the first batch, which renders immediately so the first tokens
+ * are not held back by the throttle.
+ */
 function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
   const [html, setHtml] = useState("");
   const ref = useRef<HTMLDivElement>(null);
@@ -677,13 +681,20 @@ function Markdown({ text, streaming = false }: { text: string; streaming?: boole
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mounted = useRef(true);
   const latest = useRef(0);
+  const painted = useRef(false);
+  const lastLen = useRef(0);
 
   useEffect(() => {
     const renderNow = (src: string) => {
+      painted.current = true;
       const ticket = ++latest.current;
       renderMarkdown(src).then((h) => { if (mounted.current && ticket === latest.current) setHtml(h); });
     };
     if (!streaming) { renderNow(text); return; }
+    // A shorter text means a new trailing block started; paint it at once.
+    if (text.length < lastLen.current) painted.current = false;
+    lastLen.current = text.length;
+    if (!painted.current && text) { renderNow(text); return; }
     pending.current = text;
     if (!timer.current) {
       timer.current = setTimeout(() => {

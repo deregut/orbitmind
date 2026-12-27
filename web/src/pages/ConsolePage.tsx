@@ -58,8 +58,15 @@ export function ConsolePage() {
   };
   useEffect(() => {
     load();
-    const iv = setInterval(load, 4000);
-    return () => clearInterval(iv);
+    // Pause while hidden (each load is four API calls); refresh at once
+    // when the tab comes back.
+    const iv = setInterval(() => { if (!document.hidden) load(); }, 4000);
+    const onVisible = () => { if (!document.hidden) load(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   const wrap = async (fn: () => Promise<unknown>) => {

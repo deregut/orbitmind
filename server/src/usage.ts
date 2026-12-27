@@ -1,7 +1,8 @@
 import { getDb } from "./db/client";
-import { usageRecords, settingsTable } from "./db/schema";
+import { usageRecords } from "./db/schema";
 import { and, gte, lte, sql } from "drizzle-orm";
-import type { ModelProviderConfig } from "@orbitmind/shared";
+import type { ModelProviderConfig, Settings, SpendCap } from "@orbitmind/shared";
+import { loadSettings } from "./llm/config";
 
 /**
  * Usage tracking: tokens/cost by date, model, conversation, project, kind.
@@ -73,8 +74,8 @@ export class SpendCapError extends Error {
   }
 }
 
-export async function assertWithinSpendCap(): Promise<void> {
-  const caps = await checkSpendCaps();
+export async function assertWithinSpendCap(settings?: Settings | null): Promise<void> {
+  const caps = await checkSpendCaps(settings);
   if (caps.exhausted) throw new SpendCapError();
 }
 
@@ -119,12 +120,32 @@ export async function getUsageSummary(month?: string): Promise<UsageSummary> {
   };
 }
 
-export async function checkSpendCaps(): Promise<{ exhausted: boolean; warning: boolean }> {
+/** Pure cap arithmetic (exported for tests): exhausted at/over a cap,
+ *  warning at warningPct (default 80%) of either cap. */
+export function spendCapState(
+  cap: SpendCap,
+  todayCost: number,
+  monthCost: number,
+): { exhausted: boolean; warning: boolean } {
+  const exhausted = (cap.daily > 0 && todayCost >= cap.daily) || (cap.monthly > 0 && monthCost >= cap.monthly);
+  const warningPct = cap.warningPct ?? 80;
+  const dailyPct = cap.daily > 0 ? todayCost / cap.daily : 0;
+  const monthlyPct = cap.monthly > 0 ? monthCost / cap.monthly : 0;
+  const warning = (cap.daily > 0 && dailyPct >= warningPct / 100) || (cap.monthly > 0 && monthlyPct >= warningPct / 100);
+  return { exhausted, warning };
+}
+
+/**
+ * Spend-cap state. Pass the settings the caller already loaded to avoid a
+ * settings re-read before every LLM/embedding call; when omitted they are
+ * loaded through the short settings cache. `null` means "no settings row"
+ * (no caps), matching the previous empty-table behaviour.
+ */
+export async function checkSpendCaps(settings?: Settings | null): Promise<{ exhausted: boolean; warning: boolean }> {
   const db = getDb();
-  const rows = await db.select().from(settingsTable).limit(1);
-  if (rows.length === 0) return { exhausted: false, warning: false };
-  const settings = rows[0]!.data as { spendCap?: { daily?: number; monthly?: number; warningPct?: number } };
-  const cap = { daily: Number(settings.spendCap?.daily) || 0, monthly: Number(settings.spendCap?.monthly) || 0, warningPct: settings.spendCap?.warningPct };
+  const s = settings === undefined ? await loadSettings() : settings;
+  if (!s) return { exhausted: false, warning: false };
+  const cap: SpendCap = { daily: Number(s.spendCap?.daily) || 0, monthly: Number(s.spendCap?.monthly) || 0, warningPct: s.spendCap?.warningPct };
   if (cap.daily <= 0 && cap.monthly <= 0) return { exhausted: false, warning: false };
   const today = usageDate();
   const month = today.slice(0, 7);
@@ -136,12 +157,5 @@ export async function checkSpendCaps(): Promise<{ exhausted: boolean; warning: b
     monthCost: sql<number>`coalesce(sum(${usageRecords.cost}), 0)::float8`,
   }).from(usageRecords)
     .where(and(gte(usageRecords.date, `${month}-01`), lte(usageRecords.date, `${month}-31`)));
-  const todayCost = Number(totals?.todayCost ?? 0);
-  const monthCost = Number(totals?.monthCost ?? 0);
-  const exhausted = (cap.daily > 0 && todayCost >= cap.daily) || (cap.monthly > 0 && monthCost >= cap.monthly);
-  const warningPct = cap.warningPct ?? 80;
-  const dailyPct = cap.daily > 0 ? todayCost / cap.daily : 0;
-  const monthlyPct = cap.monthly > 0 ? monthCost / cap.monthly : 0;
-  const warning = (cap.daily > 0 && dailyPct >= warningPct / 100) || (cap.monthly > 0 && monthlyPct >= warningPct / 100);
-  return { exhausted, warning };
+  return spendCapState(cap, Number(totals?.todayCost ?? 0), Number(totals?.monthCost ?? 0));
 }

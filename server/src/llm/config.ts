@@ -16,10 +16,47 @@ export interface ResolvedProvider {
   apiKey: string;
 }
 
+/**
+ * Settings are read on every chat turn (several times: the stream endpoint,
+ * the agent loop, spend-cap checks, embedding) and each read is a database
+ * round trip — over the Neon HTTP driver that is a full HTTPS request.
+ * Cache the singleton row briefly; every settings write in this process
+ * invalidates it (see invalidateSettingsCache call sites), so a save takes
+ * effect immediately here. Another instance may serve the previous value
+ * for up to SETTINGS_CACHE_MS — acceptable for a single-owner app, and the
+ * same trade-off the auth fingerprint cache already makes.
+ */
+export const SETTINGS_CACHE_MS = 4_000;
+let settingsCache: { at: number; value: Settings | null } | null = null;
+let settingsInflight: { generation: number; promise: Promise<Settings | null> } | null = null;
+/** Bumped on invalidation so a load that started before a write cannot
+ *  repopulate the cache with the pre-write value when it lands. */
+let settingsGeneration = 0;
+
+export function invalidateSettingsCache(): void {
+  settingsCache = null;
+  settingsGeneration++;
+}
+
 export async function loadSettings(): Promise<Settings | null> {
-  const rows = await getDb().select().from(settingsTable).limit(1);
-  if (rows.length === 0) return null;
-  return rows[0]!.data as Settings;
+  if (settingsCache && Date.now() - settingsCache.at < SETTINGS_CACHE_MS) {
+    // Clone so a caller mutating its copy cannot poison the cache.
+    return settingsCache.value ? structuredClone(settingsCache.value) : null;
+  }
+  if (!settingsInflight || settingsInflight.generation !== settingsGeneration) {
+    const generation = settingsGeneration;
+    const promise = (async () => {
+      const rows = await getDb().select().from(settingsTable).limit(1);
+      const value = rows.length === 0 ? null : (rows[0]!.data as Settings);
+      if (generation === settingsGeneration) settingsCache = { at: Date.now(), value };
+      return value;
+    })().finally(() => {
+      if (settingsInflight?.promise === promise) settingsInflight = null;
+    });
+    settingsInflight = { generation, promise };
+  }
+  const value = await settingsInflight.promise;
+  return value ? structuredClone(value) : null;
 }
 
 export async function loadProviders(settings?: Settings | null): Promise<ModelProviderConfig[]> {

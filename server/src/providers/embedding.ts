@@ -160,7 +160,7 @@ function raceAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
 async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings | null, signal?: AbortSignal): Promise<EmbedOutput> {
   const cfg = s?.embedding;
   if (cfg && cfg.provider !== "auto") {
-    if (cfg.provider !== "hash") await assertWithinSpendCap();
+    if (cfg.provider !== "hash") await assertWithinSpendCap(s);
     const vectors: number[][] = [];
     let reported = 0;
     let allReported = true;
@@ -173,7 +173,9 @@ async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings
     if (cfg.provider !== "hash") {
       // Provider-reported tokens when every batch reported them; otherwise a
       // chars/4 estimate so the call still shows up in usage.
-      await recordProviderUsage("embedding", cfg.provider, cfg.model ?? "",
+      // Fire-and-forget: retrieval blocks the first token, bookkeeping
+      // must not add a round trip to it.
+      void recordProviderUsage("embedding", cfg.provider, cfg.model ?? "",
         allReported && reported > 0 ? reported : estimateInputTokens(texts));
     }
     return { vectors, provider: cfg.provider, model: cfg.model ?? "" };
@@ -182,12 +184,12 @@ async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings
     if (e instanceof MissingProviderKeyError) throw e;
     return null;
   });
-  if (legacy?.provider?.embeddingModel) await assertWithinSpendCap();
+  if (legacy?.provider?.embeddingModel) await assertWithinSpendCap(s);
   const res = await embedTexts(legacy?.provider ?? null, legacy?.apiKey ?? "", texts, signal);
   const provider = res[0]?.provider ?? "hash";
   const model = res[0]?.model ?? "hash";
   if (provider !== "hash") {
-    await recordProviderUsage("embedding", provider, model, estimateInputTokens(texts));
+    void recordProviderUsage("embedding", provider, model, estimateInputTokens(texts));
   }
   return { vectors: res.map((r) => r.embedding), provider, model };
 }
