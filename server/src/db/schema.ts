@@ -86,6 +86,8 @@ export const files = pgTable("files", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   deleted: boolean("deleted").notNull().default(false),
+  /** When the file went to the trash; purged after Settings → files.trashDays. */
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
   /** "object" = Neon Object Storage key, "local" = workspace-relative path. */
   source: text("source").notNull().default("object"),
 });

@@ -1,11 +1,8 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import path from "node:path";
 import type { ImageConfig } from "@orbitmind/shared";
 import { callCustom, keyFor, providerFetch, trimSlash } from "./http";
 import { getDb } from "../db/client";
 import { files as filesTable } from "../db/schema";
-import { resolveInWorkspace, toRel } from "../tools/files";
-import { putObject } from "../storage";
+import { writeBytes, toRel } from "../tools/files";
 import { safeFetch } from "../ssrf";
 
 export interface GeneratedImage {
@@ -18,9 +15,6 @@ export interface GeneratedImage {
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
-function storageConfigured(): boolean {
-  return !!(process.env.S3_ENDPOINT && process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY);
-}
 
 function sniffMime(buf: Uint8Array): string {
   if (buf[0] === 0x89 && buf[1] === 0x50) return "image/png";
@@ -79,19 +73,9 @@ export async function generateImage(
   const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.random().toString(36).slice(2, 8)}`;
   const db = getDb();
 
-  if (storageConfigured()) {
-    const storageKey = `files/images/${stamp}.${ext}`;
-    await putObject(storageKey, new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime }), mime);
-    const [row] = await db.insert(filesTable).values({
-      projectId: opts.projectId ?? null, name: `images/${stamp}.${ext}`, mime, size: bytes.length,
-      storageKey, source: "object",
-    }).returning({ id: filesTable.id, name: filesTable.name });
-    return { fileId: row!.id, name: row!.name, url: `/api/files/${row!.id}/raw`, mime };
-  }
-
-  const abs = await resolveInWorkspace(`images/${stamp}.${ext}`);
-  await mkdir(path.dirname(abs), { recursive: true });
-  await writeFile(abs, bytes);
+  // A workspace file like any other: in object storage when it is set up,
+  // else on the workspace volume.
+  const abs = await writeBytes(`images/${stamp}.${ext}`, bytes);
   const rel = toRel(abs);
   const [row] = await db.insert(filesTable).values({
     projectId: opts.projectId ?? null, name: rel, mime, size: bytes.length, storageKey: rel, source: "local",

@@ -4,7 +4,7 @@ import { streamSSE } from "hono/streaming";
 import { randomBytes } from "node:crypto";
 import { logger } from "hono/logger";
 import { secureHeaders } from "hono/secure-headers";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import path from "node:path";
 import { z } from "zod";
@@ -31,8 +31,9 @@ import { searchWeb } from "./providers/search";
 import { embed } from "./providers/embedding";
 import { keyFor, providerFetch } from "./providers/http";
 import { rerankDocuments, rerankConfigFrom } from "./llm/rerank";
-import { getObject, hasObjectStorage } from "./storage";
-import { resolveInWorkspace, withFileScope, projectRoot, projectFolderFor } from "./tools/files";
+import { getObject, hasObjectStorage, objectStorageStatus } from "./storage";
+import { resolveInWorkspace, withFileScope, projectRoot, projectFolderFor, readBytes, writeBytes, objectKeyFor, toRel } from "./tools/files";
+import { trashFile, restoreFile, purgeFile, emptyTrash, reconcile, trashDays, purgeProjectFiles } from "./file-trash";
 import { getToolDefinitions } from "./tools";
 import { saveMemory, SCOPES } from "./memory";
 import { createMCPServer } from "./mcp/server";
@@ -189,6 +190,7 @@ const SettingsPatch = z.object({
     autoExtract: z.boolean(), autoSummarize: z.boolean(),
     extractScope: z.enum(["auto", "global", "project"]).optional(),
   }).optional(),
+  files: z.object({ trashDays: z.number().int().min(0).max(365) }).optional(),
   spendCap: z.object({ daily: z.number().min(0), monthly: z.number().min(0), warningPct: z.number().min(1).max(100).optional() }).optional(),
   agent: z.object({
     maxSteps: z.number().int().min(1).max(1000).optional(),
@@ -384,6 +386,8 @@ export function createApp() {
     return json(c, row);
   });
   app.delete("/api/projects/:id", async (c) => {
+    // Its files and folder go with it (locally and in object storage).
+    await purgeProjectFiles(idParam(c));
     await getDb().delete(schema.projects).where(eq(schema.projects.id, idParam(c)));
     return c.json({ ok: true });
   });
@@ -491,6 +495,9 @@ export function createApp() {
 
   // ---------- files (object storage uploads + local workspace versions) ----------
   const fileKey = z.string().min(1).max(512).refine((k) => { try { assertObjectKey(k); return k.startsWith("files/"); } catch { return false; } }, "key must be a valid path under files/");
+  /** Keys a browser upload may use: files/ (stand-alone objects) or the
+   *  workspace/ key that presign/multipart handed out for a workspace path. */
+  const uploadKey = z.string().min(1).max(512).refine((k) => { try { assertObjectKey(k); return k.startsWith("files/") || k.startsWith("workspace/"); } catch { return false; } }, "invalid key");
   /** ?projectId=<id> lists one project's files; without it, every file. */
   const projectFilter = (c: Context) => {
     const pid = c.req.query("projectId");
@@ -498,22 +505,68 @@ export function createApp() {
     if (!uuid.safeParse(pid).success) throw new HttpError(400, "Invalid projectId");
     return eq(schema.files.projectId, pid);
   };
+  /** ?trash=1 lists the trash instead. Listing also brings the index in
+   *  step with the workspace (files added or removed outside OrbitMind). */
   app.get("/api/files", async (c) => {
     const f = projectFilter(c);
-    return json(c, await getDb().select().from(schema.files).where(f ? and(eq(schema.files.deleted, false), f) : eq(schema.files.deleted, false)));
+    const pid = c.req.query("projectId");
+    if (pid) await reconcile(pid).catch((e) => console.warn("[files] reconcile failed:", (e as Error).message));
+    const trash = c.req.query("trash") === "1";
+    const rows = await getDb().select().from(schema.files)
+      .where(f ? and(eq(schema.files.deleted, trash), f) : eq(schema.files.deleted, trash))
+      .orderBy(trash ? desc(schema.files.deletedAt) : schema.files.name);
+    if (!trash) return json(c, rows);
+    const days = trashDays(await loadSettings().catch(() => null));
+    return json(c, rows.map((r) => ({ ...r, purgeAt: r.deletedAt ? new Date(r.deletedAt.getTime() + days * 86_400_000) : null })));
+  });
+  app.post("/api/files/:id/restore", async (c) => {
+    const [row] = await getDb().select().from(schema.files).where(eq(schema.files.id, idParam(c)));
+    if (!row) throw new HttpError(404, "Not found");
+    try { await restoreFile(row); } catch (e) { throw new HttpError(409, (e as Error).message); }
+    return c.json({ ok: true });
+  });
+  app.delete("/api/files/trash", async (c) => {
+    const pid = c.req.query("projectId");
+    if (pid && !uuid.safeParse(pid).success) throw new HttpError(400, "Invalid projectId");
+    return c.json({ ok: true, purged: await emptyTrash(pid ?? undefined) });
   });
   app.post("/api/files/meta", async (c) => {
     const b = await body(c, z.object({
       name: z.string().min(1).max(500),
       mime: z.string().max(200).default("application/octet-stream"),
       size: z.number().int().min(0).max(5 * 1024 ** 4).default(0),
-      storageKey: fileKey,
+      storageKey: uploadKey,
       projectId: uuid.nullable().optional(),
+      /** Set when the upload went to a workspace path from presign/multipart. */
+      path: z.string().min(1).max(500).optional(),
     }));
-    const [row] = await getDb().insert(schema.files).values({ ...b, source: "object", version: 1 }).returning();
+    if (!b.path && !b.storageKey.startsWith("files/")) throw new HttpError(422, "key must be under files/");
+    if (b.path) {
+      const projectId = b.projectId ?? null;
+      const row = await localFileScope(projectId, async () => {
+        const abs = await resolveInWorkspace(b.path!);
+        if (objectKeyFor(abs) !== b.storageKey) throw new HttpError(422, "storageKey does not match path");
+        const rel = toRel(abs);
+        const db = getDb();
+        const scopeWhere = and(eq(schema.files.name, rel), eq(schema.files.source, "local"), projectId ? eq(schema.files.projectId, projectId) : isNull(schema.files.projectId));
+        const [existing] = await db.select().from(schema.files).where(scopeWhere);
+        if (existing) {
+          const [r] = await db.update(schema.files).set({ size: b.size, mime: b.mime, deleted: false, deletedAt: null, updatedAt: new Date() }).where(eq(schema.files.id, existing.id)).returning();
+          return r;
+        }
+        const [r] = await db.insert(schema.files).values({ name: rel, storageKey: rel, source: "local", size: b.size, mime: b.mime, projectId }).returning();
+        return r;
+      });
+      return json(c, row);
+    }
+    const [row] = await getDb().insert(schema.files).values({ name: b.name, mime: b.mime, size: b.size, storageKey: b.storageKey, projectId: b.projectId ?? null, source: "object", version: 1 }).returning();
     return json(c, row);
   });
-  app.get("/api/files/storage", (c) => c.json({ objectStorage: hasObjectStorage() }));
+  app.get("/api/files/storage", async (c) => c.json({
+    objectStorage: hasObjectStorage(),
+    ...objectStorageStatus(),
+    trashDays: trashDays(await loadSettings().catch(() => null)),
+  }));
   // Direct upload into the workspace volume, used when no object storage is configured.
   app.post("/api/files/upload", async (c) => {
     const name = (c.req.query("name") ?? "").split(/[\\/]/).pop()!.replace(/[^\w.\- ]+/g, "_").slice(-150);
@@ -526,28 +579,51 @@ export function createApp() {
     const rel = `uploads/${name}`;
     const row = await localFileScope(projectId, async () => {
       await recordFileVersion(rel);
-      const abs = await resolveInWorkspace(rel);
-      await mkdir(dirname(abs), { recursive: true });
-      await writeFile(abs, bytes);
+      await writeBytes(rel, bytes);
       const [r] = await getDb().update(schema.files)
-        .set({ size: bytes.length, mime, deleted: false, updatedAt: new Date() })
+        .set({ size: bytes.length, mime, deleted: false, deletedAt: null, updatedAt: new Date() })
         .where(and(eq(schema.files.name, rel), eq(schema.files.source, "local"), projectId ? eq(schema.files.projectId, projectId) : isNull(schema.files.projectId)))
         .returning();
       return r;
     });
     return json(c, row);
   });
+  /** Upload target for a file going into the workspace (object storage):
+   *  `uploads/<name>` in the project's folder. The current copy, if any, is
+   *  saved as a version first. */
+  const uploadTarget = async (name: string, projectId: string | null) => {
+    const clean = name.split(/[\\/]/).pop()!.replace(/[^\w.\- ]+/g, "_").slice(-150);
+    if (!clean || clean.startsWith(".")) throw new HttpError(422, "Invalid file name");
+    const path = `uploads/${clean}`;
+    const key = await localFileScope(projectId, async () => {
+      await recordFileVersion(path);
+      const abs = await resolveInWorkspace(path);
+      await rm(abs, { force: true }); // drop the cached old copy
+      return objectKeyFor(abs);
+    });
+    return { path, key };
+  };
+  const UploadTo = z.object({
+    key: fileKey.optional(),
+    name: z.string().min(1).max(500).optional(),
+    projectId: uuid.nullable().optional(),
+    mime: z.string().max(200).default("application/octet-stream"),
+  });
   app.post("/api/files/presign", async (c) => {
-    const b = await body(c, z.object({ key: fileKey, mime: z.string().max(200).default("application/octet-stream") }));
-    return c.json({ url: await presignPut(b.key, b.mime, 900), key: b.key });
+    const b = await body(c, UploadTo);
+    const t = b.name ? await uploadTarget(b.name, b.projectId ?? null) : b.key ? { key: b.key, path: undefined } : null;
+    if (!t) throw new HttpError(422, "name or key required");
+    return c.json({ url: await presignPut(t.key, b.mime, 900), key: t.key, path: t.path });
   });
   app.post("/api/files/multipart", async (c) => {
-    const b = await body(c, z.object({ key: fileKey, partCount: z.number().int().min(1).max(10_000), mime: z.string().max(200).default("application/octet-stream") }));
-    return json(c, await beginMultipartUpload(b.key, b.partCount, b.mime));
+    const b = await body(c, UploadTo.extend({ partCount: z.number().int().min(1).max(10_000) }));
+    const t = b.name ? await uploadTarget(b.name, b.projectId ?? null) : b.key ? { key: b.key, path: undefined } : null;
+    if (!t) throw new HttpError(422, "name or key required");
+    return json(c, { ...(await beginMultipartUpload(t.key, b.partCount, b.mime)), key: t.key, path: t.path });
   });
   app.post("/api/files/multipart/complete", async (c) => {
     const b = await body(c, z.object({
-      key: fileKey,
+      key: uploadKey,
       uploadId: z.string().min(1).max(1024),
       parts: z.array(z.object({ partNumber: z.number().int().min(1).max(10_000), etag: z.string().min(1).max(200) })).min(1).max(10_000),
     }));
@@ -555,7 +631,7 @@ export function createApp() {
     return c.json({ ok: true });
   });
   app.post("/api/files/multipart/abort", async (c) => {
-    const b = await body(c, z.object({ key: fileKey, uploadId: z.string().min(1).max(1024) }));
+    const b = await body(c, z.object({ key: uploadKey, uploadId: z.string().min(1).max(1024) }));
     await abortMultipartUpload(b.key, b.uploadId);
     return c.json({ ok: true });
   });
@@ -563,14 +639,9 @@ export function createApp() {
     const id = idParam(c);
     const [row] = await getDb().select().from(schema.files).where(eq(schema.files.id, id));
     if (!row) throw new HttpError(404, "Not found");
-    if (row.source === "local") {
-      const { handlers } = await import("./tools");
-      // Snapshot first, so the version history can bring it back.
-      await localFileScope(row.projectId, () => handlers.file_delete!({ path: row.name }, {}));
-    } else {
-      await deleteObject(row.storageKey).catch((e) => console.warn("[files] object delete failed:", (e as Error).message));
-      await getDb().update(schema.files).set({ deleted: true, updatedAt: new Date() }).where(eq(schema.files.id, id));
-    }
+    // Default: to the trash. ?permanent=1 (or a file already in the trash): gone for good.
+    if (c.req.query("permanent") === "1" || row.deleted) await purgeFile(row);
+    else await trashFile(row);
     return c.json({ ok: true });
   });
   app.get("/api/files/:id/download", async (c) => {
@@ -582,7 +653,7 @@ export function createApp() {
   const fileBytes = async (row: typeof schema.files.$inferSelect): Promise<Uint8Array> => {
     if (row.source === "local") {
       return localFileScope(row.projectId, async () =>
-        new Uint8Array(await readFile(await resolveInWorkspace(row.storageKey)).catch(() => { throw new HttpError(404, "File missing"); })));
+        readBytes(row.storageKey).catch(() => { throw new HttpError(404, "File missing"); }));
     }
     return new Uint8Array(await getObject(row.storageKey));
   };

@@ -39,6 +39,8 @@ export function abortTask(taskId: string): boolean {
 
 export async function schedulerTick(opts: { awaitTasks?: boolean } = {}): Promise<number> {
   const db = getDb();
+  // Empty the trash of files past their retention (at most hourly).
+  await import("../file-trash").then((m) => m.purgeExpiredHourly()).catch((e) => console.warn("[files] trash purge failed:", (e as Error).message));
   const now = new Date();
   let ran = 0;
 

@@ -40,9 +40,17 @@ This means the operator touches environment files exactly once (first run).
     app-side** (see `server/src/db/hybrid.ts`), so Neon needs no extra
     extension.
   - Hybrid fusion = **RRF** (reciprocal rank fusion) over the two rankings.
-- **Object storage:** Neon Object Storage via `aws4fetch` (SigV4). Presigned
-  PUT/GET for direct browser uploads; multipart uploads for large files; used
-  for files, backup blobs, and (optionally) version snapshots.
+- **Object storage:** Neon Object Storage via `aws4fetch` (SigV4), checked
+  at startup. When it works it holds the whole workspace under
+  `workspace/<path>`: agent writes, version snapshots (`.versions/`), browser
+  uploads (presigned PUT / multipart straight into the project's
+  `uploads/`), generated images and backups. `WORKSPACE_ROOT` is then a cache
+  filled on first read. Without it (or when the check fails) the workspace
+  lives in `WORKSPACE_ROOT`.
+- **File lifecycle:** delete → trash (restorable, Settings → files.trashDays,
+  default 7) → purge of the record, every version and the bytes (bucket and
+  disk), from the scheduler tick. Listing a project's files reconciles the
+  index with the folder. Deleting a project deletes its folder.
 
 ## Security model
 
