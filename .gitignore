@@ -11,3 +11,7 @@ coverage/
 *.tsbuildinfo
 pnpm-debug.log*
 .tmp/
+.vercel/
+.netlify/
+.wrangler/
+.dev.vars

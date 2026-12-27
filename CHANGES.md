@@ -1,5 +1,19 @@
 # 更新紀錄
 
+## v0.5.1（2026-12-26）
+
+### 部署設定全部放到根目錄
+- `Dockerfile`、`docker-compose.yml` 移到根目錄，任何 Docker 平台（Render、Railway、Fly.io、Koyeb、Coolify、Zeabur…）都能直接偵測，不用指定路徑。`docker compose up -d` 直接用 GHCR 上的映像，會讀根目錄的 `.env`。
+- 新增 Cloudflare Workers（`wrangler.toml` + `worker.ts`）、Vercel（`vercel.json` + `api/index.mjs`）、Netlify（`netlify.toml` + `netlify/functions/`）的現成設定，匯入倉庫就能部署。Netlify 和 Cloudflare 會每分鐘自動跑排程；Vercel 免費方案的 cron 一天只能一次，DEPLOY.md 說明用外部 cron 呼叫。
+- 新增 `DEPLOY.md`：每個平台的步驟和需要的變數，包含 Windows 產生金鑰的指令。
+- 移除 `platform-docker/` 資料夾。
+
+### 修正
+- Cloudflare Workers 之前其實跑不起來：伺服器打包的開頭用了 `import.meta.url`，Workers 上是 undefined，一載入就崩潰。已修正，並用真的 Neon 資料庫在本機 Workers 執行環境實測：健康檢查、首次設定密碼、版本檢查、建立對話都正常。
+- Netlify 打包時找不到 `quickjs-emscripten`（JS 執行工具用的），函式一載入就會失敗。新增 `.npmrc` 讓它能被打包進去，已實測打包後的函式可以啟動，JS 執行也正常。
+
+---
+
 ## v0.5.0（2026-12-26）
 
 ### A2A 可以被其他 Agent 呼叫
@@ -183,4 +197,4 @@
 - 既有 vault secret 若 `allowedDomains` 為空，將無法再被注入，需要重新綁定網域
 - 每週排程格式為 `DOW HH:MM`（0=週日），cron 的星期改為標準語意（原本會差一天）
 - 對話預設 `permissionMode` 為 `inherit`（沿用專案／全域設定）
-- 啟動指令：`docker compose -f platform-docker/docker-compose.yml --env-file .env up --build -d`
+- 啟動指令：`docker compose up --build -d`

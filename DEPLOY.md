@@ -1,0 +1,73 @@
+# Deploying OrbitMind
+
+Every platform reads its own file from the repository root, so connecting the
+repo is enough. All of them need the same variables:
+
+| Variable | Value |
+| --- | --- |
+| `DATABASE_URL` | Neon connection string (pgvector is enabled by the migrations) |
+| `SESSION_SECRET` | `openssl rand -base64 32` |
+| `ENCRYPTION_KEY` | `openssl rand -hex 32` |
+| `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET` | Object storage. Needed on serverless platforms, which have no lasting disk. |
+| `SCHEDULER_TOKEN` | Only for Vercel (see below) |
+
+On Windows without openssl:
+
+```powershell
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+```
+
+The owner password is not a variable: you set it the first time you open the
+app, so open it yourself right after deploying.
+
+## Docker (any VPS, Render, Railway, Fly.io, Koyeb, Coolify, Zeabur…)
+
+`Dockerfile` and `docker-compose.yml` are in the root, so every Docker
+platform detects them without a path setting.
+
+```bash
+docker compose up -d          # prebuilt image ghcr.io/dogbro2/orbitmind:latest
+docker compose up --build -d  # or build locally
+```
+
+Compose reads `.env` from the root. Port 3000. A platform that takes an image
+instead of a repo can use `ghcr.io/dogbro2/orbitmind:latest` directly.
+
+## Cloudflare Workers — `wrangler.toml`
+
+```bash
+pnpm install
+npx wrangler secret put DATABASE_URL     # repeat for SESSION_SECRET, ENCRYPTION_KEY, S3_*
+npx wrangler deploy
+```
+
+Or connect the repo under Workers & Pages → Create → Import a repository
+(build command `pnpm install`, deploy command `npx wrangler deploy`). The web
+UI is served as static assets and a Cron Trigger runs the scheduler every
+minute. Workers needs a Neon URL (it talks to Neon over HTTP). The `file_*`
+tools have no disk here, so keep files in object storage.
+
+## Vercel — `vercel.json`
+
+Import the repo; no settings to change. `/api/*` runs in `api/index.mjs`, the
+UI is static. Vercel's free plan allows cron only once a day, so to run
+schedules and queued tasks point any external cron (for example
+cron-job.org, every minute) at:
+
+```
+POST https://<your-app>/api/scheduler/tick?wait=1
+Authorization: Bearer <SCHEDULER_TOKEN>
+```
+
+## Netlify — `netlify.toml`
+
+Import the repo; no settings to change. `/api/*` runs in
+`netlify/functions/api.mjs`, the UI is static, and
+`netlify/functions/scheduler.mjs` runs the scheduler every minute.
+
+## Notes for all serverless platforms
+
+- Migrations run automatically on the first request.
+- Function time limits apply (Vercel 60 s as configured, Netlify 26 s for
+  normal functions). Long agent tasks are better on Docker.

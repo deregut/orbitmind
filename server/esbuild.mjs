@@ -24,7 +24,8 @@ await build({
   sourcemap: true,
   external: ["quickjs-emscripten", "pg-native"],
   // Some bundled CJS deps call require(); give ESM output a working one.
-  banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
+  // import.meta.url is undefined on Cloudflare Workers, so fall back to a dummy file URL there.
+  banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(typeof import.meta.url === 'string' ? import.meta.url : 'file:///worker.js');" },
   define: { __APP_VERSION__: JSON.stringify(rootPkg.version), __APP_REPO__: JSON.stringify(repo) },
   logLevel: "info",
 });

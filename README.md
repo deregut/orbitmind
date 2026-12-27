@@ -9,7 +9,7 @@ version history, a knowledge base with hybrid search, memory, Skills, MCP,
 an agent console, scheduled tasks, a usage dashboard, a secrets vault, and
 one-click backup/restore — all on a single port.
 
-Current version: **0.5.0** (see [CHANGES.md](CHANGES.md); Settings shows
+Current version: **0.5.1** (see [CHANGES.md](CHANGES.md); Settings shows
 whether a newer [release](https://github.com/dogbro2/orbitmind/releases) exists).
 
 **Data layer 100% Neon:** Postgres (serverless, pgvector + tsvector) for the
@@ -27,18 +27,17 @@ database **and** Neon Object Storage (S3-compatible) for files/backups.
 2. **Configure environment** — copy `.env.example` to `.env` and fill in:
    - `DATABASE_URL`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`,
      `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`
-   - `ENCRYPTION_KEY` (run `openssl rand -hex 32`)
-   - `SESSION_SECRET` (run `openssl rand -base64 32`)
+   - `ENCRYPTION_KEY` (run `openssl rand -hex 32`, or on Windows `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`)
+   - `SESSION_SECRET` (run `openssl rand -base64 32`, or `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`)
 
 3. **Run** (from the repository root). Either pull the prebuilt image
    (built by GitHub Actions for every release, amd64 and arm64):
    ```bash
-   docker compose -f platform-docker/docker-compose.yml --env-file .env pull
-   docker compose -f platform-docker/docker-compose.yml --env-file .env up -d
+   docker compose up -d
    ```
    or build it yourself:
    ```bash
-   docker compose -f platform-docker/docker-compose.yml --env-file .env up --build -d
+   docker compose up --build -d
    ```
    Open **http://localhost:3000**. On first run you'll create the owner
    password (≥ 10 characters, PBKDF2) — that seeds the database and locks
@@ -117,7 +116,9 @@ Migrations are embedded and run automatically at boot (idempotent). No manual
 
 ## Deployment on serverless (Cloudflare / Vercel / Netlify)
 
-See [`platform-docker/serverless/README.md`](platform-docker/serverless/README.md).
+`wrangler.toml`, `vercel.json` and `netlify.toml` are in the repository root,
+so each platform picks up its config when you import the repo. Step-by-step
+for every platform: [`DEPLOY.md`](DEPLOY.md).
 The backend is a plain Hono app (Neon HTTP driver + `aws4fetch`), so it mounts
 as a serverless function; the frontend is a static build. In serverless, drive
 the scheduler with a platform cron calling `POST /api/scheduler/tick?wait=1`
@@ -138,5 +139,8 @@ schedule never runs twice).
 shared/              shared types, i18n catalog, permission/tool definitions
 server/              Hono backend (auth, adapters, tools, scheduler, backup, vault)
 web/                 React + Vite + Tailwind + shadcn/ui frontend (PWA)
-platform-docker/     Dockerfile + docker-compose + serverless adapter
+Dockerfile, docker-compose.yml   Docker (any host)
+wrangler.toml, worker.ts         Cloudflare Workers
+vercel.json, api/                Vercel
+netlify.toml, netlify/functions/ Netlify
 ```

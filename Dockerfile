@@ -9,14 +9,12 @@ COPY pnpm-workspace.yaml pnpm-lock.yaml package.json tsconfig.base.json ./
 COPY shared/package.json shared/
 COPY server/package.json server/
 COPY web/package.json web/
-COPY platform-docker/package.json platform-docker/
 
 RUN pnpm install --frozen-lockfile
 
 COPY shared/ shared/
 COPY server/ server/
 COPY web/ web/
-COPY platform-docker/ platform-docker/
 
 RUN pnpm --filter @orbitmind/shared build \
  && pnpm --filter @orbitmind/server build \

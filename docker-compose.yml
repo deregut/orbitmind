@@ -1,10 +1,11 @@
 # Run from the repository root:
-#   docker compose -f platform-docker/docker-compose.yml --env-file .env up --build -d
+#   docker compose up -d            (prebuilt image; reads .env in this folder)
+#   docker compose up --build -d    (build locally)
 services:
   orbitmind:
     build:
-      context: ..
-      dockerfile: platform-docker/Dockerfile
+      context: .
+      dockerfile: Dockerfile
     # Prebuilt releases: `docker compose pull`. `--build` builds it locally instead.
     image: ghcr.io/dogbro2/orbitmind:latest
     container_name: orbitmind

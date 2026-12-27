@@ -1,6 +1,6 @@
 // Cloudflare Workers entry for OrbitMind.
 //
-// Requirements (see serverless/README.md):
+// Requirements (see DEPLOY.md):
 //  - wrangler.toml: compatibility_flags = ["nodejs_compat"]
 //  - DATABASE_URL must be a Neon URL (HTTP driver); node-postgres needs TCP.
 //  - The local file_* tools have no durable filesystem here; use object
@@ -10,9 +10,7 @@
 // Build the server first (`pnpm --filter @orbitmind/server build`), which
 // emits dist/app.js alongside the Node entry.
 
-import { createApp } from "../server/dist/app.js";
-import { runMigrations } from "../server/dist/app.js";
-import { schedulerTick } from "../server/dist/app.js";
+import { createApp, runMigrations, schedulerTick } from "./server/dist/app.js";
 
 type Env = Record<string, string>;
 

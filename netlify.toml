@@ -1,0 +1,17 @@
+# Netlify: connect the repo; this file sets everything. See DEPLOY.md for the
+# environment variables (DATABASE_URL, SESSION_SECRET, ENCRYPTION_KEY, S3_*).
+[build]
+  command = "pnpm build"
+  publish = "web/dist"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  # Loads its WASM at runtime, so it is shipped as a module, not bundled.
+  external_node_modules = ["quickjs-emscripten"]
+
+# Single-page app: every non-file path serves index.html (/api/* is the function).
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

@@ -1,0 +1,21 @@
+# Cloudflare Workers. Deploy from the repository root: `npx wrangler deploy`
+# (or connect the repo in the Cloudflare dashboard; it reads this file).
+# Secrets: `npx wrangler secret put DATABASE_URL` (a Neon URL), SESSION_SECRET,
+# ENCRYPTION_KEY, and the S3_* values. See DEPLOY.md.
+name = "orbitmind"
+main = "worker.ts"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+[build]
+command = "pnpm build"
+
+# The web UI is served as static assets; /api/* goes to the Worker.
+[assets]
+directory = "web/dist"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+# Runs the scheduler (cron schedules, queued tasks) every minute.
+[triggers]
+crons = ["* * * * *"]

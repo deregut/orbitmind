@@ -2,4 +2,3 @@ packages:
   - "shared"
   - "server"
   - "web"
-  - "platform-docker"

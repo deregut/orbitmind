@@ -12,8 +12,6 @@ importers:
         specifier: ^5.6.3
         version: 5.9.3
 
-  platform-docker: {}
-
   server:
     dependencies:
       '@hono/node-server':
