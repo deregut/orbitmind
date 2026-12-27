@@ -6,6 +6,9 @@ export interface ChatMessage {
   tool_call_id?: string;
   name?: string;
   tool_calls?: ToolCallParam[];
+  /** Assistant reasoning text. Thinking models that call tools (DeepSeek,
+   *  Kimi, Qwen…) require it to be sent back within the same turn. */
+  reasoning?: string;
 }
 
 export interface ToolCallParam {
@@ -13,6 +16,9 @@ export interface ToolCallParam {
   index?: number;
   type?: string;
   function: { name: string; arguments: string };
+  /** Gemini thought signature; must be echoed back with the call or the next
+   *  request is rejected (Gemini 2.5/3 thinking models). */
+  thought_signature?: string;
 }
 
 export interface LLMTool {
@@ -90,9 +96,21 @@ export async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator
   }
 }
 
+/** Error from a provider HTTP response; carries the status and Retry-After
+ *  so the agent loop can decide whether to retry. */
+export class ProviderError extends Error {
+  constructor(message: string, public status: number, public retryAfterMs?: number) { super(message); this.name = "ProviderError"; }
+}
+
 export async function providerError(name: string, res: Response): Promise<Error> {
   const text = (await res.text().catch(() => "")).slice(0, 500);
-  return new Error(`${name} ${res.status}: ${text}`);
+  const ra = res.headers.get("retry-after");
+  let retryAfterMs: number | undefined;
+  if (ra) {
+    const secs = Number(ra);
+    retryAfterMs = Number.isFinite(secs) ? secs * 1000 : Math.max(0, Date.parse(ra) - Date.now()) || undefined;
+  }
+  return new ProviderError(`${name} ${res.status}: ${text}`, res.status, retryAfterMs);
 }
 
 // ---------- Open provider registry ----------

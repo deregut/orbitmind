@@ -342,6 +342,17 @@ const MIGRATIONS: Array<{ id: string; statements: string[] }> = [
     id: "0013_a2a_inbound",
     statements: [`ALTER TABLE agents ADD COLUMN IF NOT EXISTS a2a_token_hash text`],
   },
+  {
+    // Permission levels: every level can inherit, agents get their own mode
+    // and step budget, and the column defaults match the API ("inherit").
+    id: "0014_permission_inherit_agent_limits",
+    statements: [
+      `ALTER TABLE agents ADD COLUMN IF NOT EXISTS permission_mode text NOT NULL DEFAULT 'inherit'`,
+      `ALTER TABLE agents ADD COLUMN IF NOT EXISTS max_steps integer`,
+      `ALTER TABLE conversations ALTER COLUMN permission_mode SET DEFAULT 'inherit'`,
+      `ALTER TABLE projects ALTER COLUMN default_permission_mode SET DEFAULT 'inherit'`,
+    ],
+  },
 ];
 
 export const MIGRATION_IDS = MIGRATIONS.map((m) => m.id);

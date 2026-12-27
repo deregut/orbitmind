@@ -4,6 +4,7 @@ interface GeminiPart {
   text?: string;
   thought?: boolean;
   functionCall?: { name: string; args?: Record<string, unknown> };
+  thoughtSignature?: string;
   functionResponse?: { name: string; response: Record<string, unknown> };
 }
 interface GeminiChunk {
@@ -41,7 +42,7 @@ export function toGeminiContents(messages: ChatMessage[]): Array<{ role: "user" 
       for (const tc of m.tool_calls ?? []) {
         let args: Record<string, unknown> = {};
         try { args = JSON.parse(tc.function.arguments || "{}"); } catch {}
-        parts.push({ functionCall: { name: tc.function.name, args } });
+        parts.push({ functionCall: { name: tc.function.name, args }, ...(tc.thought_signature ? { thoughtSignature: tc.thought_signature } : {}) });
       }
     }
     push(m.role === "assistant" ? "model" : "user", parts.length ? parts : [{ text: "(empty)" }]);
@@ -83,7 +84,12 @@ export function geminiAdapter(cfg: AdapterContext): LLMAdapter {
             const i = callIndex++;
             emit({
               type: "tool_call",
-              toolCall: { index: i, id: `gemini_call_${Date.now()}_${i}`, function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args ?? {}) } },
+              toolCall: {
+                index: i,
+                id: `gemini_call_${Date.now()}_${i}`,
+                function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args ?? {}) },
+                ...(part.thoughtSignature ? { thought_signature: part.thoughtSignature } : {}),
+              },
             });
           } else if (part.text) {
             emit(part.thought ? { type: "reasoning", reasoning: part.text } : { type: "text", text: part.text });

@@ -61,11 +61,13 @@ This means the operator touches environment files exactly once (first run).
   IPv6). The check repeats at connect time through a pinned DNS lookup
   (no rebinding window), redirects are followed manually and re-checked per
   hop, and bodies are size-capped.
-- **Permission gates:** shared `TOOL_RISKS` table + policy (conversation →
+- **Permission gates:** shared `TOOL_RISKS` table + policy (conversation → agent →
   project → global). "ask" creates an approval in the inbox and blocks the
   call until the owner approves or it times out (= denied). The policy comes
   from stored settings, never from the request. MCP tools and subagents go
   through the same gate; subagents inherit the parent policy, depth ≤ 2.
+  Modes: ask, auto, read-only, and root (unattended: every tool allowed,
+  nothing waits for a person). Each level can inherit the next one.
 - **Code execution:** server-side JS runs in QuickJS WASM (no network, hard
   time, memory and stack limits).
 - **Frontend:** Markdown is sanitized with DOMPurify (no scripts/handlers,
@@ -101,6 +103,13 @@ The `server/src/tools` runner wires built-in tools to the model adapters.
 Adapters cover three protocols over native fetch: **OpenAI** Chat
 Completions, **Anthropic** Messages, **Gemini** generateContent — all with
 SSE streaming, including reasoning deltas and tool-call deltas.
+
+Runs belong to the server (`server/src/runs.ts`): a stream only subscribes,
+so a client can disconnect and re-attach (`GET /api/chat/stream/:id`), and
+`POST /api/chat/stop/:id` aborts. The loop retries transient model errors,
+continues output cut off by the token limit, keeps the transcript under a
+context budget, and on hitting the step limit writes a progress summary.
+Limits live in Settings → `agent`.
 
 ## Scheduler
 

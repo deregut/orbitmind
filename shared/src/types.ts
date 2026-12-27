@@ -389,6 +389,40 @@ export interface ImageConfig {
   custom?: CustomHttpConfig;
 }
 
+// ---------- Agent loop limits ----------
+export interface AgentLimits {
+  /** Steps (model calls) per chat turn. */
+  maxSteps?: number;
+  /** Steps per console/scheduled/A2A task run. */
+  taskMaxSteps?: number;
+  /** Default steps for a subagent. */
+  subagentMaxSteps?: number;
+  /** Output token limit per model call. */
+  maxOutputTokens?: number;
+  /** Rough context budget in characters; older tool output is trimmed past it. */
+  contextChars?: number;
+  /** Messages of earlier history loaded per turn (the rest is summarized). */
+  historyMessages?: number;
+  /** Retries for rate limits / 5xx / network errors per model call. */
+  llmRetries?: number;
+  /** Keep a chat run going when the browser tab disconnects. */
+  continueOnDisconnect?: boolean;
+}
+
+export const AGENT_DEFAULTS: Required<AgentLimits> = {
+  maxSteps: 50,
+  taskMaxSteps: 100,
+  subagentMaxSteps: 20,
+  maxOutputTokens: 8192,
+  contextChars: 300_000,
+  historyMessages: 200,
+  llmRetries: 3,
+  continueOnDisconnect: true,
+};
+
+/** Upper bound for any step budget. */
+export const MAX_STEPS_CAP = 1000;
+
 // ---------- Settings ----------
 export interface Settings {
   /** Server-only: never returned by the API. */
@@ -400,6 +434,8 @@ export interface Settings {
   kb: KBConfig;
   memory: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean };
   spendCap: SpendCap;
+  /** Agent loop limits; every field optional, see AGENT_DEFAULTS. */
+  agent?: AgentLimits;
   locale: string;
   search?: SearchConfig;
   embedding?: EmbeddingConfig;

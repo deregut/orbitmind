@@ -3,7 +3,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/client";
 import { t } from "../lib/i18n";
 import { renderMarkdown, renderMermaidIn } from "../lib/markdown";
-import { streamPost } from "../lib/sse";
+import { streamGet, streamPost } from "../lib/sse";
 import {
   buildTree, deepestLeaf, download, pathTo, siblingsOf, toMarkdown, toTurns,
   type ChatMessage, type Turn,
@@ -13,6 +13,7 @@ import { Input, Textarea } from "../components/ui/input";
 import { Badge } from "../components/ui/badge";
 import { ModelSelect } from "../components/ModelSelect";
 import { InteractionCard, type Interaction } from "../components/InteractionCard";
+import { PermissionSelect } from "../components/PermissionSelect";
 
 interface Conversation {
   id: string;
@@ -20,6 +21,8 @@ interface Conversation {
   model: string;
   activeLeafId: string | null;
   updatedAt: string;
+  permissionMode?: string;
+  permission?: Record<string, unknown>;
 }
 
 /** What the live (streaming) turn shows before it is reloaded from the server. */
@@ -44,7 +47,9 @@ type ServerEvent =
   | { type: "message"; id: string; role: string }
   | { type: "usage" }
   | { type: "done"; result: { text: string; stoppedReason: string; model: string; provider: string } }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  | { type: "attached"; startedAt: number }
+  | { type: "idle" };
 
 export function ChatPage() {
   const { id } = useParams();
@@ -63,6 +68,10 @@ export function ChatPage() {
   const [modelDraft, setModelDraft] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  /** How the last run ended, when the owner may want to continue it. */
+  const [stopped, setStopped] = useState<"max_steps" | "error" | null>(null);
+  /** Conversation the open stream belongs to. */
+  const liveConv = useRef<string | null>(null);
 
   const loadList = useCallback(() => api.get<Conversation[]>("/api/conversations").then(setConversations).catch(() => {}), []);
   const loadConv = useCallback(async (convId: string) => {
@@ -89,12 +98,16 @@ export function ChatPage() {
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: live ? "auto" : "smooth" }); }, [turns.length, live]);
 
   /** Run one streamed agent turn. */
-  const run = useCallback(async (body: { prompt?: string; parentId?: string | null; regenerate?: boolean }, convId: string, userText?: string) => {
+  /** Follow one agent run: a new turn (POST) or one already running (GET). */
+  const follow = useCallback(async (convId: string, start: (onEvent: (e: ServerEvent) => void, signal: AbortSignal) => Promise<void>, userText?: string) => {
     setError("");
+    setStopped(null);
     setLive({ text: "", reasoning: "", tools: [], interactions: [], steps: 0, userText });
-    abortRef.current = new AbortController();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    liveConv.current = convId;
     try {
-      await streamPost<ServerEvent>("/api/chat/stream", { conversationId: convId, ...body }, (e) => {
+      await start((e) => {
         setLive((cur) => {
           if (!cur) return cur;
           switch (e.type) {
@@ -111,18 +124,61 @@ export function ChatPage() {
             default: return cur;
           }
         });
-        if (e.type === "error") setError(e.message);
-      }, abortRef.current.signal);
+        if (e.type === "error") { setError(e.message); setStopped("error"); }
+        if (e.type === "done" && e.result.stoppedReason === "max_steps") setStopped("max_steps");
+      }, ac.signal);
     } catch (e) {
       if ((e as Error).name !== "AbortError") setError((e as Error).message);
     } finally {
-      abortRef.current = null;
-      setLive(null);
-      setCutAt(null);
-      await loadConv(convId).catch(() => {});
-      loadList();
+      // A newer stream (another conversation) may own the view by now.
+      if (abortRef.current === ac) {
+        abortRef.current = null;
+        liveConv.current = null;
+        setLive(null);
+        setCutAt(null);
+        await loadConv(convId).catch(() => {});
+        loadList();
+      }
     }
   }, [loadConv, loadList]);
+
+  const run = useCallback((body: { prompt?: string; parentId?: string | null; regenerate?: boolean }, convId: string, userText?: string) =>
+    follow(convId, (onEvent, signal) => streamPost<ServerEvent>("/api/chat/stream", { conversationId: convId, ...body }, onEvent, signal), userText),
+  [follow]);
+
+  // Reopening a conversation whose run is still going (tab closed, reload,
+  // another device) re-attaches to it instead of showing a frozen chat.
+  useEffect(() => {
+    // Switching conversations detaches from the old stream (the run itself
+    // keeps going on the server).
+    if (abortRef.current && liveConv.current !== id) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      liveConv.current = null;
+      setLive(null);
+    }
+    setStopped(null);
+    if (!id) return;
+    let cancelled = false;
+    api.get<Array<{ conversationId: string }>>("/api/chat/active").then((list) => {
+      if (cancelled || !list.some((r) => r.conversationId === id) || liveConv.current === id) return;
+      follow(id, (onEvent, signal) => streamGet<ServerEvent>(`/api/chat/stream/${id}`, onEvent, signal));
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [id, follow]);
+
+  /** Stop the run on the server (closing the stream alone only detaches). */
+  const stop = async () => {
+    if (id) await api.post(`/api/chat/stop/${id}`, {}).catch(() => {});
+    abortRef.current?.abort();
+  };
+
+  const saveMode = async (mode: string) => {
+    if (!id) return;
+    if (mode === "root" && !window.confirm(t("perm.rootConfirm"))) return;
+    const c = await api.put<Conversation>(`/api/conversations/${id}`, { permissionMode: mode });
+    setConv(c);
+  };
 
   const send = async () => {
     const text = input.trim();
@@ -224,6 +280,10 @@ export function ChatPage() {
           {id && (
             <>
               <ModelSelect className="h-8 max-w-[40vw] md:max-w-[260px] shrink-0" value={modelDraft} onChange={saveModel} />
+              <div className="shrink-0" title={t("chat.permissionMode")}>
+                <PermissionSelect className="h-8 max-w-[160px]" showHint={false}
+                  value={conv && Object.keys(conv.permission ?? {}).length ? undefined : conv?.permissionMode} onChange={saveMode} />
+              </div>
               <Button size="sm" variant="ghost" onClick={() => exportAs("md")}>{t("chat.exportMarkdown")}</Button>
               <Button size="sm" variant="ghost" onClick={() => exportAs("json")}>{t("chat.exportJson")}</Button>
             </>
@@ -243,6 +303,12 @@ export function ChatPage() {
                 onRegenerate={() => regenerate(turn)} onEdit={editAndResend} onSwitch={switchBranch} />
             ))}
             {live && <LiveTurn live={live} />}
+            {!live && stopped && id && (
+              <div className="flex items-center gap-3 text-sm text-slate-400">
+                <span>{stopped === "max_steps" ? t("chat.stoppedMaxSteps") : t("chat.stoppedError")}</span>
+                <Button size="sm" variant="outline" onClick={() => run({ prompt: t("chat.continuePrompt") }, id, t("chat.continuePrompt"))}>{t("chat.continue")}</Button>
+              </div>
+            )}
             {error && <div className="text-sm text-red-400 whitespace-pre-wrap">{error}</div>}
             <div ref={bottomRef} />
           </div>
@@ -259,7 +325,7 @@ export function ChatPage() {
               className="min-h-[44px]"
             />
             {live ? (
-              <Button variant="danger" onClick={() => abortRef.current?.abort()}>{t("chat.stop")}</Button>
+              <Button variant="danger" onClick={stop}>{t("chat.stop")}</Button>
             ) : (
               <Button variant="accent" onClick={send} disabled={!input.trim()}>{t("chat.send")}</Button>
             )}

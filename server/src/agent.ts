@@ -6,7 +6,11 @@ import { createAdapter, type LLMChunk, type ChatMessage, type ToolCallParam } fr
 import { loadSettings, resolveModel, providerApiType } from "./llm/config";
 import { runTool, getToolDefinitions, gateTool, type ToolContext } from "./tools";
 import { loadExposedMCPTools, clientForId, type ExposedMCPTool } from "./mcp/registry";
-import { policyFromMode, DEFAULT_POLICY, type PermissionPolicy, type PermissionMode, type Settings } from "@orbitmind/shared";
+import {
+  policyFromMode, DEFAULT_POLICY, isPermissionMode, isUnattended, AGENT_DEFAULTS, MAX_STEPS_CAP,
+  type PermissionPolicy, type Settings, type AgentLimits,
+} from "@orbitmind/shared";
+import { ProviderError } from "./llm/adapters";
 import { requestApproval, requestInteraction, type InteractionRow } from "./approvals";
 import { recordUsage, computeCost, usageDate, assertWithinSpendCap } from "./usage";
 import { searchMemories, saveMemory } from "./memory";
@@ -19,7 +23,30 @@ import { searchKnowledge } from "./kb";
  */
 
 export const MAX_SUBAGENT_DEPTH = 2;
-const HISTORY_LIMIT = 60;
+const HISTORY_LIMIT = AGENT_DEFAULTS.historyMessages;
+/** Consecutive "cut off by the output limit" continuations before giving up. */
+const MAX_TRUNCATION_CONTINUES = 3;
+
+/** Effective agent limits: Settings → agent, falling back to AGENT_DEFAULTS. */
+export function agentLimits(settings: Settings | null | undefined): Required<AgentLimits> {
+  const a = (settings?.agent ?? {}) as AgentLimits;
+  const pick = <K extends keyof AgentLimits>(k: K) => (a[k] ?? AGENT_DEFAULTS[k]) as Required<AgentLimits>[K];
+  return {
+    maxSteps: pick("maxSteps"),
+    taskMaxSteps: pick("taskMaxSteps"),
+    subagentMaxSteps: pick("subagentMaxSteps"),
+    maxOutputTokens: pick("maxOutputTokens"),
+    contextChars: pick("contextChars"),
+    historyMessages: pick("historyMessages"),
+    llmRetries: pick("llmRetries"),
+    continueOnDisconnect: pick("continueOnDisconnect"),
+  };
+}
+
+export function clampSteps(n: number | null | undefined, fallback: number): number {
+  const v = Number.isFinite(n as number) && (n as number) > 0 ? Math.floor(n as number) : fallback;
+  return Math.max(1, Math.min(v, MAX_STEPS_CAP));
+}
 
 export interface AgentTurnOptions {
   conversationId: string;
@@ -35,6 +62,8 @@ export interface AgentTurnOptions {
   depth?: number;
   /** Approval wait for gated tools (ms). */
   approvalTimeoutMs?: number;
+  /** Which default step budget applies when maxSteps is not given. */
+  kind?: "chat" | "task";
   /**
    * Where the new message attaches in the conversation tree. Omitted: the
    * conversation's active branch leaf. With `regenerate`, the id of the user
@@ -66,7 +95,7 @@ export interface AgentTurnResult {
   model: string;
   provider: string;
   usage: { inputTokens: number; outputTokens: number; cost: number };
-  stoppedReason: "completed" | "max_steps" | "spend_cap";
+  stoppedReason: "completed" | "max_steps" | "spend_cap" | "error";
 }
 
 interface ToolSpec {
@@ -81,6 +110,7 @@ interface AggToolCall {
   id?: string;
   name: string;
   arguments: string;
+  thought_signature?: string;
 }
 
 export function aggregateToolCalls(chunks: LLMChunk[]): AggToolCall[] {
@@ -93,6 +123,7 @@ export function aggregateToolCalls(chunks: LLMChunk[]): AggToolCall[] {
     if (tc.id) cur.id = tc.id;
     if (tc.function?.name) cur.name += tc.function.name;
     if (tc.function?.arguments) cur.arguments += tc.function.arguments;
+    if (tc.thought_signature && !cur.thought_signature) cur.thought_signature = tc.thought_signature;
     map.set(idx, cur);
   }
   return [...map.values()]
@@ -116,15 +147,77 @@ function isPolicy(p: unknown): p is PermissionPolicy {
   return !!p && typeof p === "object" && "default" in (p as object) && Array.isArray((p as PermissionPolicy).rules);
 }
 
-/** Conversation policy → project policy → global settings → safe default. */
+/** First level that sets something wins: conversation → agent → project →
+ *  global settings → safe default. A level whose mode is "inherit" (or
+ *  missing) and that has no rule policy passes to the next one. */
 export function policyFor(...sources: Array<{ permission?: unknown; mode?: string | null } | null | undefined>): PermissionPolicy {
   for (const s of sources) {
     if (!s) continue;
     if (isPolicy(s.permission)) return s.permission;
-    if (s.mode === "auto" || s.mode === "ask" || s.mode === "deny") return policyFromMode(s.mode as PermissionMode);
+    if (isPermissionMode(s.mode)) return policyFromMode(s.mode);
   }
   return DEFAULT_POLICY;
 }
+
+// ---------- context budget ----------
+const sizeOf = (m: ChatMessage) =>
+  (m.content?.length ?? 0) + (m.reasoning?.length ?? 0) + (m.tool_calls ?? []).reduce((n, tc) => n + (tc.function.arguments?.length ?? 0), 0);
+
+export function contextSize(msgs: ChatMessage[]): number {
+  return msgs.reduce((n, m) => n + sizeOf(m), 0);
+}
+
+const cut = (text: string, keep: number) =>
+  text.length <= keep ? text : `${text.slice(0, keep)}\n…[${text.length - keep} characters trimmed to fit the context window; re-run the tool if you need them]`;
+
+/**
+ * Keep a growing agent transcript under `budget` characters, in place.
+ * Oldest material goes first: tool output, then reasoning, then long
+ * assistant text; the first user message (the task) and the most recent
+ * `keepRecent` messages are trimmed last. Tool-call pairing is never broken.
+ */
+export function compactMessages(msgs: ChatMessage[], budget: number, keepRecent = 8): boolean {
+  if (contextSize(msgs) <= budget) return false;
+  const firstUser = msgs.findIndex((m) => m.role === "user");
+  const old = (i: number) => i < msgs.length - keepRecent && i !== firstUser;
+  const passes: Array<(m: ChatMessage, i: number) => void> = [
+    (m, i) => { if (old(i) && m.role === "tool") m.content = cut(m.content, 1500); },
+    (m, i) => { if (old(i) && m.reasoning) m.reasoning = undefined; },
+    (m, i) => { if (old(i) && m.role === "assistant") m.content = cut(m.content, 2000); },
+    (m, i) => { if (old(i) && m.role === "tool") m.content = cut(m.content, 300); },
+    (m, i) => { if (i !== firstUser && m.role === "tool") m.content = cut(m.content, 4000); },
+    (m, i) => { if (i !== firstUser) m.content = cut(m.content, 1500); },
+  ];
+  for (const pass of passes) {
+    msgs.forEach(pass);
+    if (contextSize(msgs) <= budget) return true;
+  }
+  return true;
+}
+
+// ---------- retrying model calls ----------
+const RETRYABLE = /\b(408|409|425|429|500|502|503|504|520|522|524|529)\b|overloaded|rate.?limit|temporar|try again|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|socket|network|terminated|stream (?:closed|ended)|premature/i;
+const CONTEXT_OVERFLOW = /context.{0,20}(length|window|limit)|maximum context|too many tokens|prompt is too long|input.{0,20}too long|reduce the length|token limit/i;
+
+export function isRetryableLLMError(e: unknown): boolean {
+  const err = e as Error & { status?: number };
+  if (err?.name === "AbortError") return false;
+  if (err instanceof ProviderError) return err.status === 429 || err.status >= 500 || err.status === 408;
+  return RETRYABLE.test(err?.message ?? "");
+}
+export function isContextOverflow(e: unknown): boolean {
+  return CONTEXT_OVERFLOW.test((e as Error)?.message ?? "");
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(t); reject(Object.assign(new Error("Aborted"), { name: "AbortError" })); }, { once: true });
+  });
+}
+
+const isTruncated = (finish: string) => /^(length|max_tokens|MAX_TOKENS)$/i.test(finish);
 
 type MsgRow = typeof messages.$inferSelect;
 
@@ -141,7 +234,7 @@ export async function loadBranch(conversationId: string, leafId: string | null):
   }
   return path.reverse();
 }
-type StoredToolCall = { id?: string; name?: string; arguments?: string; status?: string };
+type StoredToolCall = { id?: string; name?: string; arguments?: string; status?: string; thought_signature?: string };
 
 /** Load the most recent messages (oldest first) as provider-neutral history,
  *  repairing tool-call pairing so providers never see an orphan. */
@@ -165,7 +258,14 @@ export function toChatHistory(rows: MsgRow[]): ChatMessage[] {
       out.push({
         role: "assistant",
         content: m.content === "(no text)" ? "" : m.content,
-        ...(calls.length ? { tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name ?? "", arguments: c.arguments ?? "{}" } })) } : {}),
+        ...(calls.length ? {
+          tool_calls: calls.map((c) => ({
+            id: c.id, type: "function",
+            function: { name: c.name ?? "", arguments: c.arguments ?? "{}" },
+            ...(c.thought_signature ? { thought_signature: c.thought_signature } : {}),
+          })),
+          ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+        } : {}),
       });
     } else if (m.role === "tool") {
       out.push({ role: "tool", content: m.content, tool_call_id: calls[0]?.id, name: calls[0]?.name });
@@ -230,14 +330,23 @@ async function rollingSummary(
   signal?: AbortSignal,
 ): Promise<string> {
   const upto = conversation.summaryUpto ? new Date(conversation.summaryUpto).getTime() : 0;
-  const fresh = overflow.filter((m) => new Date(m.createdAt).getTime() > upto && (m.role === "user" || m.role === "assistant") && m.content);
+  const fresh = overflow.filter((m) => new Date(m.createdAt).getTime() > upto && (m.role !== "system") && !m.hidden
+    && (m.content || ((m.toolCalls as StoredToolCall[]) ?? []).length));
   if (!fresh.length) return conversation.summary ?? "";
-  const transcript = fresh.map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 2000)}`).join("\n\n").slice(-40_000);
+  // Tool activity is part of what happened in a long task: keep a short
+  // trace of calls and results, not just the chat text.
+  const line = (m: MsgRow) => {
+    const calls = ((m.toolCalls as StoredToolCall[]) ?? []).filter((c) => c?.name);
+    if (m.role === "tool") return `TOOL RESULT (${calls[0]?.name ?? "tool"}): ${m.content.slice(0, 400)}`;
+    const callText = m.role === "assistant" && calls.length ? `\n[called: ${calls.map((c) => `${c.name}(${(c.arguments ?? "").slice(0, 200)})`).join(", ")}]` : "";
+    return `${m.role.toUpperCase()}: ${m.content.slice(0, 2000)}${callText}`;
+  };
+  const transcript = fresh.map(line).join("\n\n").slice(-40_000);
   let text = "";
   try {
     await adapter.chat({
       model,
-      system: "You maintain a running summary of a conversation. Merge the previous summary with the new messages into a concise summary (max 300 words) that keeps decisions, facts, open questions and user preferences. Output only the summary.",
+      system: "You maintain a running summary of a conversation between a user and an autonomous agent. Merge the previous summary with the new messages into a concise summary (max 400 words) that keeps the user's goal, decisions, facts, files created or changed, what the tools found, what is done and what remains, open questions and user preferences. Output only the summary.",
       messages: [{ role: "user", content: `Previous summary:\n${conversation.summary || "(none)"}\n\nNew messages:\n${transcript}` }],
       maxTokens: 800,
       signal,
@@ -299,6 +408,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   if (agentId && !agent) throw new Error("Agent not found");
   if (agent && !agent.enabled) throw new Error("Agent is disabled");
   const settings = await loadSettings();
+  const limits = agentLimits(settings);
 
   const override = opts.model ? (opts.providerId && !opts.model.includes(":") ? `${opts.providerId}:${opts.model}` : opts.model) : null;
   const { providerId, model, resolved } = await resolveModel(
@@ -327,12 +437,15 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   const toolDefs: ToolSpec[] = [...builtins, ...mcpTools];
   const mcpByName = new Map(mcpTools.map((t) => [t.name, t]));
 
-  // ---- permissions ----
+  // ---- permissions: conversation → agent → project → settings ----
+  const convHasPolicy = Object.keys((conversation.permission as object) ?? {}).length > 0;
   const policy = policyFor(
-    { permission: conversation.permission, mode: Object.keys((conversation.permission as object) ?? {}).length ? null : conversation.permissionMode },
+    { permission: conversation.permission, mode: convHasPolicy ? null : conversation.permissionMode },
+    agent ? { mode: (agent as { permissionMode?: string }).permissionMode } : null,
     project ? { permission: project.permission, mode: project.defaultPermissionMode } : null,
     settings ? { permission: settings.permission, mode: settings.permissionMode } : null,
   );
+  const unattended = isUnattended(policy);
 
   const emit = (e: AgentEvent) => { try { opts.onEvent?.(e); } catch { /* client gone */ } };
   const onInteraction = (row: InteractionRow) => emit({ type: "interaction", interaction: row });
@@ -355,6 +468,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
         onCreated: onInteraction,
       })) === "approved",
     askUser: async (question, choices) => {
+      // Root / unattended: nobody will answer, so don't stall the run.
+      if (unattended) return "Running unattended: nobody can answer right now. Decide with your best judgment, state the assumption you made, and keep going.";
       const r = await requestInteraction({
         kind: "question",
         toolName: "ask_user",
@@ -378,22 +493,27 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
         payload: { language, code, timeoutSec },
         conversationId: conversation.id,
         agentId: agent?.id ?? null,
-        // A browser has to pick it up; don't block the run for long.
-        timeoutMs: Math.min(opts.approvalTimeoutMs ?? 120_000, 120_000) + timeoutSec * 1000,
+        // A browser has to pick it up; don't block the run for long (and
+        // even less when nobody is watching).
+        timeoutMs: (unattended ? 30_000 : Math.min(opts.approvalTimeoutMs ?? 120_000, 120_000)) + timeoutSec * 1000,
         signal: opts.signal,
         onCreated: onInteraction,
       });
-      if (r.status !== "answered") return "Python runs in the browser (Pyodide), and no OrbitMind tab picked up the job. Open OrbitMind in a browser and try again.";
+      if (r.status !== "answered") return "Python runs in the browser (Pyodide), and no OrbitMind tab picked up the job. Use language \"javascript\" (runs on the server) or open OrbitMind in a browser.";
       const resp = (r.response ?? {}) as { stdout?: string; result?: string; error?: string };
       return [resp.stdout, resp.result ? `=> ${resp.result}` : "", resp.error ? `Error: ${resp.error}` : ""].filter(Boolean).join("\n") || "(no output)";
     },
     runSubagent: async (task, maxSteps) =>
-      runSubagentTask(task, maxSteps ?? 5, {
+      runSubagentTask(task, maxSteps ?? limits.subagentMaxSteps, {
         projectId: conversation.projectId,
         policy,
         depth: depth + 1,
         model: `${providerId}:${model}`,
         signal: opts.signal,
+        approvalTimeoutMs: opts.approvalTimeoutMs,
+        // Approvals / questions raised inside the subagent show up in the
+        // parent's live view, so the owner can answer them there.
+        onInteraction,
       }),
   };
 
@@ -435,64 +555,81 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   }
   emit({ type: "start", conversationId: conversation.id, userMessageId, model, provider: providerId });
 
+  const historyLimit = limits.historyMessages;
   const branch = await loadBranch(conversation.id, lastId);
-  const history = toChatHistory(branch.slice(-HISTORY_LIMIT));
+  const history = toChatHistory(branch.slice(-historyLimit));
   if (!history.length) throw new Error("Nothing to respond to: send a message first.");
   const lastUserText = [...branch].reverse().find((m) => m.role === "user")?.content ?? "";
   let summary = "";
-  if (branch.length > HISTORY_LIMIT) {
+  if (branch.length > historyLimit) {
     summary = settings?.memory?.autoSummarize
-      ? await rollingSummary(conversation, branch.slice(0, -HISTORY_LIMIT), adapter, model, opts.signal)
+      ? await rollingSummary(conversation, branch.slice(0, -historyLimit), adapter, model, opts.signal)
       : conversation.summary ?? "";
   }
   const basePrompt = agent?.systemPrompt || project?.instructions || "You are OrbitMind, a helpful autonomous AI agent.";
   const sysPrompt = basePrompt
+    + (unattended ? "\n\nYou are running unattended (no human is watching). Do not wait for confirmation: make reasonable decisions, note your assumptions, and carry the task through to the end." : "")
     + (summary ? `\n\nSummary of earlier conversation:\n${summary}` : "")
     + (await memoryPreamble(settings, lastUserText, { projectId: conversation.projectId, conversationId: conversation.id }))
     + (await kbPreamble(settings, lastUserText, conversation.projectId));
 
-  const maxSteps = Math.max(1, Math.min(opts.maxSteps ?? 12, 50));
+  const defaultSteps = opts.kind === "task" ? limits.taskMaxSteps : limits.maxSteps;
+  const maxSteps = clampSteps(opts.maxSteps ?? (agent as { maxSteps?: number | null } | undefined)?.maxSteps, defaultSteps);
+  const budget = Math.max(20_000, limits.contextChars - sysPrompt.length);
   let steps = 0;
   let toolCallCount = 0;
   const total = { inputTokens: 0, outputTokens: 0, cost: 0 };
   let finalText = "";
   let stoppedReason: AgentTurnResult["stoppedReason"] = "max_steps";
+  let truncatedInARow = 0;
+  let emptyNudged = false;
   const lm: ChatMessage[] = [...history];
+  const tools = toolDefs.map((t) => ({ name: t.name, description: t.description, parameters: t.inputSchema }));
 
-  while (steps < maxSteps) {
-    try {
-      await assertWithinSpendCap();
-    } catch (e) {
-      stoppedReason = "spend_cap";
-      finalText = (e as Error).message;
-      await persist({ role: "assistant", content: finalText });
-      break;
+  /** One model call with retries (rate limits, 5xx, dropped streams) and a
+   *  compaction retry when the provider says the context is too long. */
+  const callModel = async (withTools: boolean): Promise<{ chunks: LLMChunk[]; finish: string }> => {
+    let attempt = 0;
+    let compactedForOverflow = false;
+    for (;;) {
+      compactMessages(lm, budget);
+      const chunks: LLMChunk[] = [];
+      let finish = "stop";
+      try {
+        await adapter.chat(
+          { model, system: sysPrompt, messages: lm, tools: withTools ? tools : undefined, maxTokens: limits.maxOutputTokens, signal: opts.signal },
+          (c) => {
+            chunks.push(c);
+            if (c.type === "text" && c.text) emit({ type: "text", delta: c.text });
+            else if (c.type === "reasoning" && c.reasoning) emit({ type: "reasoning", delta: c.reasoning });
+            else if (c.type === "done" && c.finishReason) finish = c.finishReason;
+          },
+        );
+        return { chunks, finish };
+      } catch (e) {
+        if ((e as Error).name === "AbortError" || opts.signal?.aborted) throw new Error("Agent run aborted");
+        if (isContextOverflow(e) && !compactedForOverflow) {
+          compactedForOverflow = true;
+          compactMessages(lm, Math.floor(contextSize(lm) / 2), 4);
+          emit({ type: "step", step: steps });
+          continue;
+        }
+        if (isRetryableLLMError(e) && attempt < limits.llmRetries) {
+          attempt++;
+          const ra = (e as ProviderError).retryAfterMs;
+          const wait = Math.min(ra ?? 2000 * 2 ** (attempt - 1), 60_000) + Math.floor(Math.random() * 500);
+          console.warn(`[agent] model call failed (${(e as Error).message.slice(0, 120)}), retry ${attempt}/${limits.llmRetries} in ${wait} ms`);
+          await sleep(wait, opts.signal).catch(() => { throw new Error("Agent run aborted"); });
+          // A partial stream may already have been shown; start a fresh block.
+          if (chunks.length) emit({ type: "step", step: steps });
+          continue;
+        }
+        throw new Error(`LLM call failed: ${(e as Error).message}`);
+      }
     }
-    steps++;
-    emit({ type: "step", step: steps });
+  };
 
-    const chunks: LLMChunk[] = [];
-    try {
-      await adapter.chat(
-        {
-          model,
-          system: sysPrompt,
-          messages: lm,
-          tools: toolDefs.map((t) => ({ name: t.name, description: t.description, parameters: t.inputSchema })),
-          maxTokens: 4096,
-          signal: opts.signal,
-        },
-        (c) => {
-          chunks.push(c);
-          if (c.type === "text" && c.text) emit({ type: "text", delta: c.text });
-          else if (c.type === "reasoning" && c.reasoning) emit({ type: "reasoning", delta: c.reasoning });
-        },
-      );
-    } catch (e) {
-      if ((e as Error).name === "AbortError") throw new Error("Agent run aborted");
-      throw new Error(`LLM call failed: ${(e as Error).message}`);
-    }
-
+  const account = async (chunks: LLMChunk[]) => {
     const stepUsage = { inputTokens: 0, outputTokens: 0 };
     for (const c of chunks) {
       if (c.type === "usage" && c.usage) {
@@ -515,71 +652,148 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
       ...stepUsage,
       cost,
     }).catch((e) => console.error("[usage] record failed:", (e as Error).message));
+    return { ...stepUsage, cost };
+  };
 
-    const text = chunks.filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
-    const reasoning = chunks.filter((c) => c.type === "reasoning").map((c) => c.reasoning ?? "").join("");
-    const toolCalls = aggregateToolCalls(chunks);
+  try {
+    while (steps < maxSteps) {
+      try {
+        await assertWithinSpendCap();
+      } catch (e) {
+        stoppedReason = "spend_cap";
+        finalText = (e as Error).message;
+        await persist({ role: "assistant", content: finalText });
+        break;
+      }
+      steps++;
+      emit({ type: "step", step: steps });
 
-    const tcParams: ToolCallParam[] = toolCalls.map((tc) => ({ id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments || "{}" } }));
-    lm.push({ role: "assistant", content: text, ...(tcParams.length ? { tool_calls: tcParams } : {}) });
-    await persist({
-      role: "assistant",
-      content: text || (toolCalls.length ? "" : "(no text)"),
-      reasoning: reasoning || null,
-      usage: { ...stepUsage, cost },
-      toolCalls: toolCalls.map((tc) => ({ id: tc.id, name: tc.name, arguments: tc.arguments })),
-    });
-    finalText = text;
+      const { chunks, finish } = await callModel(true);
+      const usage = await account(chunks);
 
-    if (toolCalls.length === 0) {
-      stoppedReason = "completed";
-      break;
-    }
+      const text = chunks.filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
+      const reasoning = chunks.filter((c) => c.type === "reasoning").map((c) => c.reasoning ?? "").join("");
+      let toolCalls = aggregateToolCalls(chunks);
+      const truncated = isTruncated(finish);
+      // A call cut off by the output limit has half-written JSON arguments:
+      // don't run it, tell the model instead.
+      const broken = truncated ? toolCalls.filter((tc) => !parseToolArgs(tc.arguments).ok) : [];
+      if (broken.length) toolCalls = toolCalls.filter((tc) => !broken.includes(tc));
 
-    for (const tc of toolCalls) {
-      toolCallCount++;
-      emit({ type: "tool_call", id: tc.id!, name: tc.name, arguments: tc.arguments });
-      const parsed = parseToolArgs(tc.arguments);
-      let output: string;
-      let ok = false;
-      if (!parsed.ok) {
-        output = parsed.error;
-      } else if (mcpByName.has(tc.name)) {
-        const t = mcpByName.get(tc.name)!;
-        const gate = await gateTool(tc.name, "write", parsed.value, toolCtx);
-        if (!gate.ok) output = gate.output;
-        else {
-          const found = await clientForId(t.connectionId);
-          if (!found) output = "MCP server no longer exists.";
+      const tcParams: ToolCallParam[] = toolCalls.map((tc) => ({
+        id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments || "{}" },
+        ...(tc.thought_signature ? { thought_signature: tc.thought_signature } : {}),
+      }));
+      lm.push({ role: "assistant", content: text, ...(tcParams.length ? { tool_calls: tcParams } : {}), ...(reasoning ? { reasoning } : {}) });
+      await persist({
+        role: "assistant",
+        content: text || (toolCalls.length ? "" : "(no text)"),
+        reasoning: reasoning || null,
+        usage,
+        toolCalls: toolCalls.map((tc) => ({ id: tc.id, name: tc.name, arguments: tc.arguments, ...(tc.thought_signature ? { thought_signature: tc.thought_signature } : {}) })),
+      });
+      if (text) finalText = text;
+
+      if (toolCalls.length === 0) {
+        if (truncated && truncatedInARow < MAX_TRUNCATION_CONTINUES) {
+          truncatedInARow++;
+          lm.push({
+            role: "user",
+            content: broken.length
+              ? `[system] Your last tool call (${broken.map((b) => b.name).join(", ")}) was cut off by the output token limit before its arguments were complete, so it did not run. Retry it with smaller arguments (for example write a large file in several parts).`
+              : "[system] Your last reply was cut off by the output token limit. Continue exactly where you stopped, without repeating.",
+          });
+          continue;
+        }
+        if (!text.trim() && !emptyNudged && steps < maxSteps) {
+          // Some models end a tool-heavy run with an empty message; ask once
+          // for the actual answer instead of finishing with nothing.
+          emptyNudged = true;
+          lm.push({ role: "user", content: "[system] Your last reply was empty. Continue the task, or give the final answer if it is done." });
+          continue;
+        }
+        stoppedReason = "completed";
+        break;
+      }
+      truncatedInARow = 0;
+
+      for (const tc of toolCalls) {
+        if (opts.signal?.aborted) throw new Error("Agent run aborted");
+        toolCallCount++;
+        emit({ type: "tool_call", id: tc.id!, name: tc.name, arguments: tc.arguments });
+        const parsed = parseToolArgs(tc.arguments);
+        let output: string;
+        let ok = false;
+        if (!parsed.ok) {
+          output = parsed.error;
+        } else if (mcpByName.has(tc.name)) {
+          const t = mcpByName.get(tc.name)!;
+          const gate = await gateTool(tc.name, "write", parsed.value, toolCtx);
+          if (!gate.ok) output = gate.output;
           else {
-            try {
-              output = await found.client.callTool(t.remoteName, parsed.value);
-              ok = true;
-            } catch (e) {
-              output = `MCP tool error: ${(e as Error).message}`;
-            } finally {
-              await found.client.close().catch(() => {});
+            const found = await clientForId(t.connectionId);
+            if (!found) output = "MCP server no longer exists.";
+            else {
+              try {
+                output = await found.client.callTool(t.remoteName, parsed.value);
+                ok = true;
+              } catch (e) {
+                output = `MCP tool error: ${(e as Error).message}`;
+              } finally {
+                await found.client.close().catch(() => {});
+              }
             }
           }
+        } else if (!toolDefs.some((d) => d.name === tc.name)) {
+          output = `Tool not available: ${tc.name}`;
+        } else {
+          const r = await runTool(tc.name, parsed.value, toolCtx);
+          ok = r.ok;
+          output = r.output;
         }
-      } else if (!toolDefs.some((d) => d.name === tc.name)) {
-        output = `Tool not available: ${tc.name}`;
-      } else {
-        const r = await runTool(tc.name, parsed.value, toolCtx);
-        ok = r.ok;
-        output = r.output;
+
+        const content = output.slice(0, 20_000);
+        emit({ type: "tool_result", id: tc.id!, name: tc.name, ok, output: content.slice(0, 4000) });
+        lm.push({ role: "tool", content, tool_call_id: tc.id, name: tc.name });
+        await persist({ role: "tool", content, toolCalls: [{ id: tc.id, name: tc.name, status: ok ? "done" : "error" }] });
       }
-
-      const content = output.slice(0, 20_000);
-      emit({ type: "tool_result", id: tc.id!, name: tc.name, ok, output: content.slice(0, 4000) });
-      lm.push({ role: "tool", content, tool_call_id: tc.id, name: tc.name });
-      await persist({ role: "tool", content, toolCalls: [{ id: tc.id, name: tc.name, status: ok ? "done" : "error" }] });
+      if (broken.length) {
+        lm.push({ role: "user", content: `[system] Your tool call ${broken.map((b) => b.name).join(", ")} was cut off by the output token limit and did not run. Retry it with smaller arguments.` });
+      }
     }
+
+    if (stoppedReason === "max_steps") {
+      // Out of steps: say so in the conversation (not just in the API
+      // result), with what was done and what is left, so the owner can
+      // simply reply "continue".
+      finalText = await wrapUp(maxSteps);
+    }
+  } catch (e) {
+    const msg = (e as Error).message;
+    // Leave a visible trace instead of a conversation that just stops.
+    await persist({
+      role: "assistant",
+      content: msg === "Agent run aborted" ? "⏹ Stopped." : `⚠️ The run stopped after ${steps} step(s): ${msg}\n\nReply "continue" to pick up from here.`,
+    }).catch(() => {});
+    throw e;
   }
 
-  if (stoppedReason === "max_steps") {
-    finalText = finalText || `Stopped after ${maxSteps} steps without a final answer.`;
+  async function wrapUp(limit: number): Promise<string> {
+    const note = `[system] The step limit (${limit}) for this turn has been reached, so no more tools can run now. In the user's language, briefly report what has been done, what is left, and that the user can reply "continue" (or raise the step limit in Settings) to go on.`;
+    lm.push({ role: "user", content: note });
+    let text = "";
+    try {
+      const { chunks } = await callModel(false);
+      await account(chunks);
+      text = chunks.filter((c) => c.type === "text").map((c) => c.text ?? "").join("").trim();
+    } catch (e) {
+      console.warn("[agent] wrap-up failed:", (e as Error).message);
+    }
+    text ||= `Stopped after ${limit} steps without a final answer. Reply "continue" to keep going, or raise the step limit in Settings.`;
+    await persist({ role: "assistant", content: text });
+    return text;
   }
+
   await db.update(conversations).set({ updatedAt: new Date(), activeLeafId: lastId }).where(eq(conversations.id, conversation.id));
 
   if (stoppedReason === "completed" && depth === 0 && settings?.memory?.enabled && settings.memory.autoExtract) {
@@ -597,7 +811,15 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
 export async function runSubagentTask(
   task: string,
   maxSteps: number,
-  parent: { projectId: string | null; policy: PermissionPolicy; depth: number; model?: string; signal?: AbortSignal },
+  parent: {
+    projectId: string | null;
+    policy: PermissionPolicy;
+    depth: number;
+    model?: string;
+    signal?: AbortSignal;
+    approvalTimeoutMs?: number;
+    onInteraction?: (row: InteractionRow) => void;
+  },
 ): Promise<string> {
   if (maxSteps <= 0 || !task.trim()) return "";
   if (parent.depth > MAX_SUBAGENT_DEPTH) return "Subagent depth limit reached.";
@@ -605,18 +827,22 @@ export async function runSubagentTask(
     title: `Subagent: ${task.slice(0, 40)}`,
     projectId: parent.projectId,
     model: parent.model ?? "",
-    permissionMode: "ask",
+    permissionMode: "inherit",
     permission: parent.policy,
   }).returning({ id: conversations.id });
   try {
     const run = await runAgentTurn({
       conversationId: conv!.id,
       userInput: task,
-      maxSteps: Math.min(maxSteps, 8),
+      maxSteps: clampSteps(maxSteps, AGENT_DEFAULTS.subagentMaxSteps),
       depth: parent.depth,
       signal: parent.signal,
+      approvalTimeoutMs: parent.approvalTimeoutMs,
+      onEvent: (e) => { if (e.type === "interaction") parent.onInteraction?.(e.interaction); },
     });
-    return run.text;
+    return run.stoppedReason === "max_steps"
+      ? `${run.text}\n\n(Subagent hit its step limit of ${run.turns}; the task may be incomplete.)`
+      : run.text;
   } catch (e) {
     return `Subagent error: ${(e as Error).message}`;
   }

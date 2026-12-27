@@ -19,7 +19,7 @@ import { versionInfo } from "./version";
 import { getUsageSummary, checkSpendCaps } from "./usage";
 import { listSecrets, createSecret, deleteSecret } from "./vault";
 import { beginMultipartUpload, completeMultipartUpload, abortMultipartUpload, deleteObject, presignPut, presignGet, assertObjectKey } from "./storage";
-import { schedulerTick, computeNextRun } from "./scheduler";
+import { schedulerTick, computeNextRun, abortTask } from "./scheduler";
 import { runTool, recordFileVersion, type ToolContext } from "./tools";
 import { restoreSnapshot } from "./tools/files";
 import { ingestDocument, deleteDocument, reembedAll } from "./kb";
@@ -38,11 +38,15 @@ import { saveMemory, SCOPES } from "./memory";
 import { createMCPServer } from "./mcp/server";
 import { clientForId } from "./mcp/registry";
 import { policyFor } from "./agent";
+import { startRun, getRun, stopRun, snapshot, activeRuns, type LiveRun } from "./runs";
+import { MAX_STEPS_CAP } from "@orbitmind/shared";
 import { loadSettings, providerApiType } from "./llm/config";
 
 // ---------- validation helpers ----------
 const uuid = z.string().uuid();
-const mode = z.enum(["auto", "ask", "deny"]);
+const mode = z.enum(["root", "auto", "ask", "deny"]);
+/** A stored per-level mode: a real mode, or "inherit" (use the next level). */
+const modeOrInherit = z.enum(["inherit", "root", "auto", "ask", "deny"]);
 const policySchema = z.object({
   default: z.enum(["allow", "ask", "deny"]),
   rules: z.array(z.object({
@@ -50,6 +54,7 @@ const policySchema = z.object({
     risk: z.enum(["safe", "read", "write", "dangerous"]).optional(),
     decision: z.enum(["allow", "ask", "deny"]),
   })).max(100),
+  unattended: z.boolean().optional(),
 });
 
 class HttpError extends Error {
@@ -175,6 +180,16 @@ const SettingsPatch = z.object({
     autoExtract: z.boolean(), autoSummarize: z.boolean(),
   }).optional(),
   spendCap: z.object({ daily: z.number().min(0), monthly: z.number().min(0), warningPct: z.number().min(1).max(100).optional() }).optional(),
+  agent: z.object({
+    maxSteps: z.number().int().min(1).max(1000).optional(),
+    taskMaxSteps: z.number().int().min(1).max(1000).optional(),
+    subagentMaxSteps: z.number().int().min(1).max(200).optional(),
+    maxOutputTokens: z.number().int().min(256).max(200_000).optional(),
+    contextChars: z.number().int().min(20_000).max(4_000_000).optional(),
+    historyMessages: z.number().int().min(10).max(2000).optional(),
+    llmRetries: z.number().int().min(0).max(10).optional(),
+    continueOnDisconnect: z.boolean().optional(),
+  }).optional(),
   locale: z.string().max(16).optional(),
   search: SearchSettings.optional(),
   embedding: EmbeddingSettings.optional(),
@@ -186,7 +201,8 @@ const ProjectCreate = z.object({
   name: z.string().min(1).max(200),
   instructions: z.string().max(50_000).default(""),
   defaultModel: z.string().max(260).default(""),
-  defaultPermissionMode: mode.default("ask"),
+  // "inherit" (default) = conversations in this project follow Settings.
+  defaultPermissionMode: modeOrInherit.default("inherit"),
   permission: policySchema.optional(),
   kbConfig: z.record(z.unknown()).optional(),
   /** Project file space: a sub-directory of the workspace (empty = shared). */
@@ -211,6 +227,10 @@ const AgentCreate = z.object({
   systemPrompt: z.string().max(50_000).optional(),
   tools: z.array(z.string().max(80)).max(200).default([]),
   enabled: z.boolean().default(true),
+  /** Permission for this agent's runs (tasks, schedules, A2A, group chat). */
+  permissionMode: modeOrInherit.default("inherit"),
+  /** Step budget for one run of this agent; null = Settings default. */
+  maxSteps: z.number().int().min(1).max(1000).nullable().optional(),
 });
 
 function json(c: Context, v: unknown) { return c.json(v as object); }
@@ -312,7 +332,11 @@ export function createApp() {
       (patch as Record<string, unknown>)[kind] = restSvc;
     }
     // Merge; ownerAuth is preserved and cannot be set here.
-    const next = { ...current, ...patch, ownerAuth: current.ownerAuth };
+    const next: Record<string, unknown> = { ...current, ...patch, ownerAuth: current.ownerAuth };
+    // The picker saves a mode; a stored rule policy would otherwise keep
+    // overriding it silently, so a new mode without a policy drops the old one.
+    if (patch.permissionMode && !patch.permission) delete next.permission;
+    if (patch.agent) next.agent = { ...((current.agent as object) ?? {}), ...patch.agent };
     await db.update(schema.settingsTable).set({ data: next, updatedAt: new Date() }).where(eq(schema.settingsTable.id, "singleton"));
     await db.insert(schema.auditLogs).values({ action: "settings.update", detail: { keys: Object.keys(patch) } });
     return c.json({ ok: true });
@@ -329,7 +353,9 @@ export function createApp() {
     const id = idParam(c);
     const b = await body(c, ProjectUpdate);
     if (!Object.keys(b).length) throw new HttpError(422, "Nothing to update");
-    const [row] = await getDb().update(schema.projects).set(b).where(eq(schema.projects.id, id)).returning();
+    // Choosing a mode replaces any stored rule policy (else the mode is ignored).
+    const set = b.defaultPermissionMode && !b.permission ? { ...b, permission: {} } : b;
+    const [row] = await getDb().update(schema.projects).set(set).where(eq(schema.projects.id, id)).returning();
     if (!row) throw new HttpError(404, "Not found");
     return json(c, row);
   });
@@ -355,10 +381,11 @@ export function createApp() {
       title: z.string().min(1).max(200).optional(),
       model: z.string().max(260).optional(),
       projectId: uuid.nullable().optional(),
-      permissionMode: z.enum(["auto", "ask", "deny", "inherit"]).optional(),
+      permissionMode: modeOrInherit.optional(),
       permission: policySchema.or(z.object({}).strict()).optional(),
     }));
-    const [row] = await getDb().update(schema.conversations).set({ ...b, updatedAt: new Date() }).where(eq(schema.conversations.id, id)).returning();
+    const set = b.permissionMode && !b.permission ? { ...b, permission: {} } : b;
+    const [row] = await getDb().update(schema.conversations).set({ ...set, updatedAt: new Date() }).where(eq(schema.conversations.id, id)).returning();
     if (!row) throw new HttpError(404, "Not found");
     return json(c, row);
   });
@@ -389,7 +416,7 @@ export function createApp() {
       title: z.string().max(200).default("New conversation"),
       projectId: uuid.nullable().optional(),
       model: z.string().max(260).default(""),
-      permissionMode: mode.optional(),
+      permissionMode: modeOrInherit.optional(),
       permission: policySchema.optional(),
     }));
     const [row] = await getDb().insert(schema.conversations).values({
@@ -793,10 +820,13 @@ export function createApp() {
     return json(c, row);
   });
   app.post("/api/tasks/:id/cancel", async (c) => {
+    const id = idParam(c);
     const rows = await getDb().update(schema.tasks).set({ status: "cancelled", finishedAt: new Date() })
-      .where(and(eq(schema.tasks.id, idParam(c)), eq(schema.tasks.status, "queued"))).returning();
-    if (!rows.length) throw new HttpError(409, "Only queued tasks can be cancelled");
-    return c.json({ ok: true });
+      .where(and(eq(schema.tasks.id, id), eq(schema.tasks.status, "queued"))).returning();
+    if (rows.length) return c.json({ ok: true });
+    // A running task is aborted here; its runner records it as cancelled.
+    if (abortTask(id)) return c.json({ ok: true, aborted: true });
+    throw new HttpError(409, "Only queued tasks, or tasks running on this server, can be cancelled");
   });
   app.get("/api/approvals", async (c) => {
     const kind = c.req.query("kind");
@@ -1046,47 +1076,83 @@ export function createApp() {
     agentId: uuid.optional(),
     model: z.string().max(260).optional(),
     providerId: z.string().max(64).optional(),
-    maxSteps: z.number().int().min(1).max(50).optional(),
+    /** Omitted: agent setting, then Settings → agent.maxSteps. */
+    maxSteps: z.number().int().min(1).max(MAX_STEPS_CAP).optional(),
   }).refine((v) => !v.regenerate || !!v.parentId, { message: "regenerate needs parentId" });
 
-  /** Server-Sent Events: start, step, text/reasoning deltas, tool_call,
-   *  tool_result, interaction (approval / question / python job), usage,
-   *  message, done | error. Closing the connection aborts the run. */
-  app.post("/api/chat/stream", async (c) => {
-    const b = await body(c, ChatStream);
-    const [conv] = await getDb().select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.id, b.conversationId));
-    if (!conv) throw new HttpError(404, "Conversation not found");
-    const { runAgentTurn } = await import("./agent");
-    return streamSSE(c, async (stream) => {
-      const ac = new AbortController();
-      stream.onAbort(() => ac.abort());
+  /** Pipe a live run to an SSE response until it ends or the client leaves. */
+  const followRun = (c: Context, run: LiveRun, prefix: unknown[], abortOnLeave: boolean) =>
+    streamSSE(c, async (stream) => {
       let queue = Promise.resolve();
       const send = (data: unknown) => {
         queue = queue.then(() => stream.writeSSE({ data: JSON.stringify(data) })).catch(() => {});
         return queue;
       };
+      let finish!: () => void;
+      const ended = new Promise<void>((r) => { finish = r; });
+      const listener = (e: unknown) => { if ((e as { type?: string }).type === "end") finish(); else void send(e); };
+      // Snapshot and subscribe in the same tick so no event falls in between.
+      for (const e of [...prefix, ...snapshot(run)]) void send(e);
+      run.listeners.add(listener);
+      stream.onAbort(() => {
+        run.listeners.delete(listener);
+        // Closing the tab only detaches, unless the owner turned that off.
+        if (abortOnLeave) run.controller.abort();
+        finish();
+      });
       const keepAlive = setInterval(() => { void stream.write(": ping\n\n").catch(() => {}); }, 15_000);
       try {
-        await runAgentTurn({
-          conversationId: b.conversationId,
-          userInput: b.regenerate ? undefined : b.prompt,
-          parentId: b.parentId,
-          regenerate: b.regenerate,
-          agentId: b.agentId,
-          model: b.model,
-          providerId: b.providerId,
-          maxSteps: b.maxSteps ?? 12,
-          signal: ac.signal,
-          onEvent: (e) => { void send(e); },
-        });
-      } catch (e) {
-        await send({ type: "error", message: (e as Error).message });
+        await Promise.race([ended, run.done]);
       } finally {
         clearInterval(keepAlive);
+        run.listeners.delete(listener);
         await queue;
       }
     });
+
+  /** Server-Sent Events: start, step, text/reasoning deltas, tool_call,
+   *  tool_result, interaction (approval / question / python job), usage,
+   *  message, done | error. The run belongs to the server: disconnecting
+   *  detaches (re-attach with GET /api/chat/stream/:id) unless Settings →
+   *  agent.continueOnDisconnect is off; POST /api/chat/stop/:id aborts it. */
+  app.post("/api/chat/stream", async (c) => {
+    const b = await body(c, ChatStream);
+    const [conv] = await getDb().select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.id, b.conversationId));
+    if (!conv) throw new HttpError(404, "Conversation not found");
+    if (getRun(b.conversationId)) throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
+    const { runAgentTurn, agentLimits } = await import("./agent");
+    const keepGoing = agentLimits(await loadSettings()).continueOnDisconnect;
+    const run = startRun(b.conversationId, async (signal, emit) => {
+      await runAgentTurn({
+        conversationId: b.conversationId,
+        userInput: b.regenerate ? undefined : b.prompt,
+        parentId: b.parentId,
+        regenerate: b.regenerate,
+        agentId: b.agentId,
+        model: b.model,
+        providerId: b.providerId,
+        maxSteps: b.maxSteps,
+        kind: "chat",
+        signal,
+        onEvent: emit,
+      });
+    });
+    if (!run) throw new HttpError(409, "This conversation is already running.");
+    return followRun(c, run, [], !keepGoing);
   });
+
+  /** Runs in progress (the chat list shows them; a reopened chat re-attaches). */
+  app.get("/api/chat/active", (c) => c.json(activeRuns()));
+
+  /** Re-attach to a run in progress: replays the step being worked on, then
+   *  follows live. Ends at once with {type:"idle"} when nothing is running. */
+  app.get("/api/chat/stream/:id", async (c) => {
+    const run = getRun(idParam(c));
+    if (!run) return streamSSE(c, async (stream) => { await stream.writeSSE({ data: JSON.stringify({ type: "idle" }) }); });
+    return followRun(c, run, [{ type: "attached", startedAt: run.startedAt }], false);
+  });
+
+  app.post("/api/chat/stop/:id", async (c) => c.json({ ok: stopRun(idParam(c)) }));
 
   // ---------- chat run (non-streaming agent loop entry) ----------
   app.post("/api/chat/run", async (c) => {
@@ -1098,7 +1164,7 @@ export function createApp() {
       agentId: uuid.optional(),
       model: z.string().max(260).optional(),
       providerId: z.string().max(64).optional(),
-      maxSteps: z.number().int().min(1).max(50).optional(),
+      maxSteps: z.number().int().min(1).max(MAX_STEPS_CAP).optional(),
       // Direct tool invocation (no LLM). Permission comes from the
       // conversation/project/global policy, never from the request.
       tool: z.string().max(80).optional(),
@@ -1113,7 +1179,7 @@ export function createApp() {
       const settings = await loadSettings();
       const ctx: ToolContext = {
         policy: policyFor(
-          { permission: conv.permission, mode: conv.permissionMode },
+          { permission: conv.permission, mode: Object.keys((conv.permission as object) ?? {}).length ? null : conv.permissionMode },
           project ? { permission: project.permission, mode: project.defaultPermissionMode } : null,
           settings ? { permission: settings.permission, mode: settings.permissionMode } : null,
         ),
@@ -1135,7 +1201,8 @@ export function createApp() {
         agentId: b.agentId,
         model: b.model,
         providerId: b.providerId,
-        maxSteps: b.maxSteps ?? 12,
+        maxSteps: b.maxSteps,
+        kind: "chat",
         signal: c.req.raw.signal,
       });
       return json(c, result);

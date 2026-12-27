@@ -4,11 +4,11 @@ import { api } from "../lib/client";
 import { t } from "../lib/i18n";
 import { Button } from "../components/ui/button";
 import { Input, Textarea } from "../components/ui/input";
-import { Select } from "../components/ui/select";
 import { Card, CardHeader } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
 import { Modal } from "../components/ui/modal";
 import { ModelSelect } from "../components/ModelSelect";
+import { PermissionSelect } from "../components/PermissionSelect";
 
 interface Project {
   id: string;
@@ -19,7 +19,7 @@ interface Project {
   filesRoot?: string | null;
 }
 
-const EMPTY = { name: "", instructions: "", defaultModel: "", defaultPermissionMode: "ask", filesRoot: "" };
+const EMPTY = { name: "", instructions: "", defaultModel: "", defaultPermissionMode: "inherit", filesRoot: "" };
 
 export function ProjectsPage() {
   const navigate = useNavigate();
@@ -64,7 +64,7 @@ export function ProjectsPage() {
     navigate(`/chat/${c.id}`);
   };
 
-  const perm = (m: string) => (m === "auto" ? t("project.permissionAuto") : m === "deny" ? t("project.permissionDeny") : t("project.permissionAsk"));
+  const perm = (m: string) => t(`perm.mode.${m || "inherit"}`);
 
   return (
     <div className="p-6 max-w-4xl mx-auto">
@@ -99,11 +99,9 @@ export function ProjectsPage() {
           <Textarea placeholder={t("project.instructions")} rows={4} value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} />
           <ModelSelect className="w-full" value={form.defaultModel} onChange={(v) => setForm({ ...form, defaultModel: v })} />
           <Input placeholder={t("project.filesRootPh")} value={form.filesRoot} onChange={(e) => setForm({ ...form, filesRoot: e.target.value })} />
-          <Select className="w-full" value={form.defaultPermissionMode} onChange={(e) => setForm({ ...form, defaultPermissionMode: e.target.value })}>
-            <option value="ask">{t("project.permissionAsk")}</option>
-            <option value="auto">{t("project.permissionAuto")}</option>
-            <option value="deny">{t("project.permissionDeny")}</option>
-          </Select>
+          <div className="text-xs text-slate-400">{t("project.defaultPermission")}</div>
+          <PermissionSelect value={form.defaultPermissionMode}
+            onChange={(v) => { if (v !== "root" || window.confirm(t("perm.rootConfirm"))) setForm({ ...form, defaultPermissionMode: v }); }} />
           {error && <p className="text-xs text-red-400">{error}</p>}
           <Button variant="accent" className="w-full justify-center" onClick={save} disabled={!form.name.trim()}>{t("common.save")}</Button>
         </div>

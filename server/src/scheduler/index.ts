@@ -1,6 +1,6 @@
 import { getDb } from "../db/client";
 import { schedules, tasks, agents, conversations } from "../db/schema";
-import { and, eq, inArray, isNull, lte, lt } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, lt, sql } from "drizzle-orm";
 import { computeNextRun } from "./cron";
 
 export { computeNextRun } from "./cron";
@@ -20,10 +20,22 @@ export type ScheduledTask = typeof schedules.$inferSelect;
  */
 
 const MAX_CONCURRENT_TASKS = Number(process.env.MAX_CONCURRENT_TASKS ?? 2);
-const STALE_TASK_MS = 60 * 60_000;
+/** A task still "running" this long after it started is treated as lost
+ *  (crash, restart, serverless timeout). Long tasks need a generous value. */
+const STALE_TASK_MS = Number(process.env.STALE_TASK_MINUTES ?? 360) * 60_000;
 const PRIORITY: Record<string, number> = { high: 0, normal: 1, low: 2 };
 
 const running = new Set<Promise<void>>();
+/** Abort handles of tasks running in this process, by task id. */
+const controllers = new Map<string, AbortController>();
+
+/** Abort a task running in this process. */
+export function abortTask(taskId: string): boolean {
+  const ac = controllers.get(taskId);
+  if (!ac) return false;
+  ac.abort();
+  return true;
+}
 
 export async function schedulerTick(opts: { awaitTasks?: boolean } = {}): Promise<number> {
   const db = getDb();
@@ -52,7 +64,9 @@ export async function schedulerTick(opts: { awaitTasks?: boolean } = {}): Promis
     }
     const claimed = await db.update(schedules)
       .set({ lastRun: now, nextRun: next, enabled: next !== null })
-      .where(and(eq(schedules.id, s.id), eq(schedules.nextRun, s.nextRun!)))
+      // JS dates carry milliseconds, Postgres microseconds: compare at ms
+      // precision or a value written by SQL (now() …) never matches.
+      .where(and(eq(schedules.id, s.id), sql`date_trunc('milliseconds', ${schedules.nextRun}) = ${s.nextRun!.toISOString()}::timestamptz`))
       .returning({ id: schedules.id });
     if (claimed.length === 0) continue; // another replica got it
 
@@ -139,21 +153,30 @@ async function executeTask(task: typeof tasks.$inferSelect): Promise<void> {
     }).returning({ id: conversations.id });
     await db.update(tasks).set({ conversationId: conv!.id }).where(eq(tasks.id, task.id));
     const { runAgentTurn } = await import("../agent");
+    const ac = new AbortController();
+    controllers.set(task.id, ac);
     const res = await runAgentTurn({
       conversationId: conv!.id,
       userInput: task.prompt,
       agentId: agent.id,
-      maxSteps: 12,
-      // Unattended: wait at most 10 minutes for a human to answer approvals.
+      // Agent's own step budget, else Settings → agent.taskMaxSteps.
+      kind: "task",
+      signal: ac.signal,
+      // Nobody may be watching: wait at most 10 minutes for an approval
+      // (root mode never asks at all).
       approvalTimeoutMs: 10 * 60_000,
     });
+    const note = res.stoppedReason === "max_steps" ? `\n\n(Stopped at the step limit of ${res.turns}; raise the agent's max steps or Settings → task steps.)` : "";
     await db.update(tasks)
-      .set({ status: "done", result: res.text, finishedAt: new Date() })
+      .set({ status: "done", result: res.text + note, finishedAt: new Date() })
       .where(and(eq(tasks.id, task.id), eq(tasks.status, "running")));
   } catch (e) {
+    const msg = (e as Error).message;
     await db.update(tasks)
-      .set({ status: "failed", result: (e as Error).message, finishedAt: new Date() })
+      .set({ status: msg === "Agent run aborted" ? "cancelled" : "failed", result: msg, finishedAt: new Date() })
       .where(and(eq(tasks.id, task.id), eq(tasks.status, "running")));
+  } finally {
+    controllers.delete(task.id);
   }
 }
 
