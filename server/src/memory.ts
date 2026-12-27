@@ -72,6 +72,9 @@ export async function searchMemories(query: string, ctx: { projectId?: string | 
     )) as MemoryHit[];
   }
 
+  // No memories in scope: skip the embedding round-trip.
+  const any = (await runRaw(`SELECT 1 FROM memories WHERE ${where} LIMIT 1`, params)) as unknown[];
+  if (!any.length) return [];
   const emb = await embedOne(q, "query").catch(() => null);
   if (emb) {
     const vec = toPgVector(emb);

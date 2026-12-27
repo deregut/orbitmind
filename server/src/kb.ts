@@ -159,6 +159,14 @@ export async function searchKnowledge(
   topK: number,
   settings: Settings | null,
 ): Promise<Array<KBSearchResult & { filename: string }>> {
+  // Nothing to search: skip the embedding (and rerank) round-trips.
+  const any = (await runRaw(
+    projectId
+      ? `SELECT 1 FROM kb_chunks WHERE project_id IS NULL OR project_id = $1 LIMIT 1`
+      : `SELECT 1 FROM kb_chunks WHERE project_id IS NULL LIMIT 1`,
+    projectId ? [projectId] : [],
+  )) as unknown[];
+  if (!any.length) return [];
   const q = await embed([query], "query", settings).catch((e) => {
     console.warn("[kb] query embedding failed, keyword search only:", (e as Error).message);
     return { vectors: [] as number[][] };

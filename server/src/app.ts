@@ -8,7 +8,7 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import path from "node:path";
 import { z } from "zod";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, gte, isNull } from "drizzle-orm";
 import { authMiddleware, authRoutes } from "./auth";
 import { getEnvConfig } from "./config";
 import { getDb } from "./db/client";
@@ -390,7 +390,13 @@ export function createApp() {
 
   // ---------- conversations / messages ----------
   app.get("/api/conversations", async (c) => {
-    const rows = await getDb().select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt));
+    // The list only needs a few columns; the rolling summary and policies
+    // can be large and are loaded with the conversation itself.
+    const t = schema.conversations;
+    const rows = await getDb().select({
+      id: t.id, title: t.title, model: t.model, projectId: t.projectId, agentId: t.agentId,
+      permissionMode: t.permissionMode, activeLeafId: t.activeLeafId, archived: t.archived, updatedAt: t.updatedAt, createdAt: t.createdAt,
+    }).from(t).orderBy(desc(t.updatedAt));
     // Group-chat backing and subagent conversations are internal.
     return json(c, rows.filter((r) => !r.title.startsWith("group:") && !r.title.startsWith("Subagent: ")));
   });
@@ -454,10 +460,16 @@ export function createApp() {
     }).returning();
     return json(c, row);
   });
+  /** ?since=<ISO time> returns only messages created at or after it, so the
+   *  chat can fetch what a turn added instead of the whole conversation. */
   app.get("/api/conversations/:id/messages", async (c) => {
-    const rows = await getDb().select().from(schema.messages)
-      .where(eq(schema.messages.conversationId, idParam(c)))
-      .orderBy(schema.messages.createdAt);
+    const since = c.req.query("since");
+    const sinceDate = since ? new Date(since) : null;
+    if (sinceDate && Number.isNaN(+sinceDate)) throw new HttpError(400, "Invalid since");
+    const m = schema.messages;
+    const rows = await getDb().select().from(m)
+      .where(sinceDate ? and(eq(m.conversationId, idParam(c)), gte(m.createdAt, sinceDate)) : eq(m.conversationId, idParam(c)))
+      .orderBy(m.createdAt);
     return json(c, rows);
   });
   app.post("/api/conversations/:id/messages", async (c) => {
