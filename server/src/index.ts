@@ -1,0 +1,57 @@
+import { serve } from "@hono/node-server";
+import { loadEnvConfig } from "./config";
+import { createApp } from "./app";
+import { runMigrations } from "./db/migrate";
+import { closeDb } from "./db/client";
+import { schedulerTick, drainTasks } from "./scheduler";
+
+const PORT = Number(process.env.PORT ?? 3000);
+
+async function main() {
+  console.log("[orbitmind] booting…");
+  try {
+    loadEnvConfig(); // fail fast on missing/weak secrets
+  } catch (e) {
+    console.error(`[orbitmind] ${(e as Error).message}`);
+    process.exit(1);
+  }
+  try {
+    await runMigrations();
+    console.log("[orbitmind] migrations applied");
+  } catch (e) {
+    console.error("[orbitmind] migration failed:", (e as Error).message);
+    process.exit(1);
+  }
+
+  const app = createApp();
+  const server = serve({ fetch: app.fetch, port: PORT, hostname: "0.0.0.0" }, (info) =>
+    console.log(`[orbitmind] listening on :${info.port}`),
+  );
+
+  // Scheduler tick every 30s; ticks never overlap.
+  let ticking = false;
+  const tick = async () => {
+    if (ticking) return;
+    ticking = true;
+    try { await schedulerTick(); } catch (e) { console.error("[orbitmind] scheduler error", e); }
+    finally { ticking = false; }
+  };
+  const timer = setInterval(tick, 30_000);
+  void tick();
+
+  const shutdown = async (sig: string) => {
+    console.log(`[orbitmind] ${sig}: shutting down…`);
+    clearInterval(timer);
+    server.close();
+    await Promise.race([drainTasks(), new Promise((r) => setTimeout(r, 20_000))]);
+    await closeDb().catch(() => {});
+    process.exit(0);
+  };
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

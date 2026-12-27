@@ -1,0 +1,87 @@
+import { type LLMAdapter, type AdapterContext, type ToolCallParam, sseData, providerError } from "./adapters";
+
+interface OpenAIResponseChunk {
+  choices?: Array<{
+    delta?: {
+      content?: string | null;
+      reasoning_content?: string;
+      reasoning?: string;
+      tool_calls?: ToolCallParam[];
+    };
+    finish_reason?: string | null;
+  }>;
+  usage?: { prompt_tokens: number; completion_tokens: number } | null;
+}
+
+/** OpenAI Chat Completions (and any OpenAI-compatible endpoint). */
+export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
+  return {
+    id: "openai",
+    async chat(opts, emit) {
+      const base = (cfg.baseUrl || "https://api.openai.com/v1").replace(/\/$/, "");
+      const messages: unknown[] = [
+        ...(opts.system ? [{ role: "system", content: opts.system }] : []),
+        ...opts.messages.map((m) => {
+          if (m.role === "assistant" && m.tool_calls?.length) {
+            return {
+              role: "assistant",
+              content: m.content || null,
+              tool_calls: m.tool_calls.map((tc) => ({
+                id: tc.id,
+                type: "function",
+                function: { name: tc.function.name, arguments: tc.function.arguments || "{}" },
+              })),
+            };
+          }
+          if (m.role === "tool") {
+            return { role: "tool", tool_call_id: m.tool_call_id, content: m.content };
+          }
+          return { role: m.role, content: m.content };
+        }),
+      ];
+      const tools = opts.tools?.length
+        ? opts.tools.map((t) => ({
+            type: "function",
+            function: { name: t.name, description: t.description, parameters: t.parameters },
+          }))
+        : undefined;
+
+      const res = await fetch(`${base}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cfg.apiKey}` },
+        body: JSON.stringify({
+          model: opts.model,
+          messages,
+          tools,
+          temperature: opts.temperature ?? 0.7,
+          max_tokens: opts.maxTokens,
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
+        signal: opts.signal,
+      });
+      if (!res.ok) throw await providerError("OpenAI", res);
+      if (!res.body) throw new Error("No response body");
+
+      let finishReason = "stop";
+      // Usage arrives in a final chunk with empty `choices` after
+      // finish_reason, so read until [DONE] instead of returning early.
+      for await (const payload of sseData(res.body)) {
+        if (payload === "[DONE]") break;
+        let json: OpenAIResponseChunk;
+        try { json = JSON.parse(payload); } catch { continue; }
+        const choice = json.choices?.[0];
+        const delta = choice?.delta;
+        if (delta?.content) emit({ type: "text", text: delta.content });
+        const reasoning = delta?.reasoning_content ?? delta?.reasoning;
+        if (reasoning) emit({ type: "reasoning", reasoning });
+        if (delta?.tool_calls) for (const tc of delta.tool_calls) emit({ type: "tool_call", toolCall: tc });
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
+        if (json.usage) {
+          emit({ type: "usage", usage: { inputTokens: json.usage.prompt_tokens ?? 0, outputTokens: json.usage.completion_tokens ?? 0 } });
+        }
+      }
+      emit({ type: "done", finishReason });
+    },
+  };
+}

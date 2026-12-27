@@ -1,0 +1,186 @@
+# 更新紀錄
+
+## v0.5.0（2026-12-26）
+
+### A2A 可以被其他 Agent 呼叫
+- 控制台的每個 Agent 多了「Expose via A2A」：按下後產生一組權杖（只顯示一次），並給出 A2A 網址與 Agent Card 網址。其他支援 A2A 的 Agent 用這個網址和權杖就能呼叫它。
+- 支援 `message/send`、`tasks/get`、`tasks/cancel`；Agent Card 在 `/api/a2a/<agent>/.well-known/agent-card.json`。呼叫會以控制台任務執行，危險工具一樣要你核准。
+- 「New A2A token」換一組權杖，「Stop A2A」停止對外。不需要新增任何環境變數。
+- 實測：OrbitMind 自己當外部 Agent，用 a2a_call 呼叫自己公開的 Agent，來回成功。
+
+### 版本號
+- 版本寫在各個 package.json（目前 0.5.0），設定頁標題下方顯示目前版本，並和 GitHub 上最新的 Release 比對，顯示是否為最新版（每 6 小時檢查一次，也可以按「Check now」）。
+- 比對用的倉庫取自根目錄 package.json 的 `repository` 欄位。
+
+### Docker 建置
+- 新增 GitHub Actions：推送 `v*` 標籤時自動建置 Docker 映像（amd64 與 arm64）推到 GHCR，並建立 GitHub Release，內容取自本檔對應版本的段落。
+- 新增 `.dockerignore`，建置時不會把 node_modules 和 dist 送進去。
+
+---
+
+## v0.4.0（2026-12-26）實機逐項驗收與修正
+
+### 實測發現並修好的問題
+- **知識庫從來沒有自動帶進對話**：「啟用 / Top K」設定其實沒有作用，只有模型主動呼叫 kb_search 才查得到。現在每次對話都會自動檢索相關片段（附檔名），預設開啟。
+- **沒有設定 S3 時，檔案上傳、備份、圖片生成全部失敗**：現在改存到工作區磁碟（`/workspace` volume），Agent 的檔案工具碰不到存放區。
+- **MCP 連不到本機或區網的伺服器**（被 SSRF 防護擋下，自架的 MCP 常在 localhost 或 docker 內網）：MCP 是擁有者設定的，現在預設允許；要擋的話設 `MCP_BLOCK_PRIVATE=true`。
+- **DuckDuckGo 在雲端主機常被機器人檢查擋下，卻顯示「沒有結果」**：現在會明確說被擋，並提示改用 SearXNG、Tavily 等；設定頁的搜尋「測試」按鈕在 0 筆結果時也會顯示失敗。
+- **todo 工具的參數沒有定義欄位**：模型不知道要填什麼，結果清單只剩空白項目。已補上 schema，常見寫法也能接受。
+- **重新產生或編輯重送時，舊回覆還留在畫面上**：現在會先隱藏被取代的那段。
+- Agent 和專案的模型欄位改為下拉選單（只列出已啟用的模型），跟聊天頁一致。
+
+### 實測通過
+對話（串流、推理、工具卡片、行內核准、ask_user、重新產生分支、編輯、匯出、切換模型、重新整理後保留、停止）、知識庫（txt/md/docx/pdf 上傳、自動檢索、kb_search）、記憶、技能、專案（指令、專屬檔案資料夾）、檔案（上傳、Agent 寫入的檔案）、控制台（Agent、任務執行完成）、排程（到時間自動執行 Agent）、群組對話、MCP（工具箱對外提供，自己連自己呼叫成功）、保管庫、用量、備份與還原、Python（Pyodide）、JavaScript（QuickJS）、web_fetch、圖片生成、Embedding 設定、重新嵌入、SearXNG 搜尋。
+
+### MCP / A2A 權杖直接貼上
+- 新增 MCP 伺服器、新增遠端 Agent（A2A）時，權杖直接貼在表單裡即可，伺服器會自動加密存進保管庫（綁定該網址的主機），之後不會再回傳。不用再先到保管庫建立、再填名稱。
+
+### 服務供應商調整
+- 搜尋移除 Brave（要信用卡驗證）和 Bing（Bing Search API 已在 2025-08-11 停止服務）。Embedding 移除 Ollama。以前存了這些選項的設定會自動退回預設值。
+- 搜尋、Embedding、Rerank、圖片的 Base URL 改成有標題的欄位，空白時直接顯示預設網址；填 `https://xxx/v1` 這種帶版本的網址也不會重複變成 `/v1/v1`。
+- API Key 直接貼上，自動加密存進保管庫，不用再先建保管庫項目。
+
+### 檔案預覽與打包下載
+- 檔案頁每個檔案多一個「Preview」：圖片直接顯示；PDF 用 pdf.js 逐頁畫出來（手機瀏覽器也能看）；Markdown 排版後顯示；文字和程式碼原樣顯示。
+- 右上角「Download all (.zip)」把所有檔案打包成一個 zip 下載（本機工作區和 S3 的檔案都包含）。
+- API Key、權杖、保管庫內容不再限制長度。
+- 修正：上一版 shared 的語系檔有重複的鍵，會讓 `pnpm build` 失敗。
+
+### 頁面捲動
+- 修正：主要內容區原本設成不能捲動，設定、檔案、控制台等較長的頁面用滑鼠滾輪捲不下去。現在可以正常捲動。
+- 設定頁的標題列（含 Save）固定在頂部，捲到哪裡都按得到。
+
+### 手機版
+- 手機上側欄預設收起，左上角選單按鈕展開，點選頁面或旁邊空白處自動收起。
+- 對話、群組對話的列表在手機上也預設收起，標題列左邊的按鈕可以展開；選一個對話後自動收起。
+- 手機沒有滑鼠懸停，所以對話列表的改名和刪除按鈕在手機上直接顯示。
+- 按鈕文字不再折成兩行；所有頁面在 390px 寬的手機上都不會超出畫面。
+
+---
+
+## v0.3.0（2026-12-25）補齊未完成功能
+
+驗證：server 測試 87 項、web 測試 17 項全過（含真實 Postgres）；兩邊型別檢查、vite build 通過；打包後的伺服器實際啟動並提供前端與圖示。
+
+### 串流回覆
+- `POST /api/chat/stream`（SSE）：逐字輸出文字、推理過程、工具呼叫與結果、核准／提問、用量；關閉連線即中止。
+- 聊天頁重寫：對話列表（搜尋、重新命名、刪除）、即時工具卡片（可展開輸入／輸出）、推理面板、行內核准按鈕與提問表單、停止按鈕。
+
+### 可自訂供應商（設定頁 + 「測試」按鈕）
+- **搜尋**：DuckDuckGo、SearXNG、Tavily、Serper、Google CSE、Exa、Jina、自訂 HTTP。
+- **Embedding**：OpenAI 相容（含 vLLM、LM Studio 等）、Gemini、Cohere、Voyage、Jina、hash、自訂 HTTP；可指定維度；查詢與文件分開 input type；「重新嵌入」一鍵重建知識庫與記憶向量。
+- **Rerank**：Jina、Cohere、Voyage、TEI cross-encoder、自訂 HTTP；Base URL 皆可覆寫。
+- **圖片生成**：OpenAI 相容或自訂 HTTP；圖片存到物件儲存或工作區，在聊天中直接顯示。
+- **聊天模型**：每個供應商可選 API 格式（OpenAI 相容／Anthropic／Gemini）與價格。
+- 自訂 HTTP 範本：`{{query}}`、`{{texts}}`、`{{documents}}`、`{{prompt}}`、`{{key}}` 等變數，JSON 結果路徑（如 `data[*].embedding`）。
+
+### 先前未實作，現已補上
+- `ask_user`：Agent 會停下來等你回答（聊天中或控制台皆可回覆）。
+- Python：`code_run` 的 `language: "python"` 在瀏覽器 Pyodide worker 執行（獨立 CSP、逾時會終止）。
+- 群組對話：輪流、主持人指定下一位、辯論＋結論，支援 `@名稱`，串流顯示。
+- 對話分支：編輯訊息、重新產生、切換分支（‹ 1/2 ›）；送給模型的歷史只取目前分支。
+- 匯出 Markdown／JSON。
+- 知識庫：瀏覽器端解析 PDF（pdf.js）、DOCX（mammoth）、HTML、程式碼與文字檔；可多檔上傳；區塊大小與重疊可設定。
+- 記憶：自動擷取事實（去重）、長對話滾動摘要。
+- A2A 遠端 Agent：讀取 agent card、`message/send`、輪詢 `tasks/get`；Agent 用 `a2a_call` 呼叫。
+- MCP 伺服器工具箱：挑選工具開放給外部 MCP 客戶端，Bearer 權杖（只顯示一次、可輪替）。
+- MCP 用戶端：建立時自動列出工具、重新整理、啟用／停用、存取權杖從 vault 讀取。
+- 專案：編輯／刪除、專屬檔案空間資料夾、「在專案中開新對話」。
+- 檔案：大檔分段上傳（需儲存桶 CORS 開放 ETag）、刪除、版本歷史與還原。
+- 排程：可指定 Agent 與提示詞（原本建立的排程不會做任何事）、顯示下次執行、啟用／停用、刪除。
+- 控制台：Agent 編輯（模型、系統提示詞、工具白名單）、任務結果與相依、遠端 Agent。
+- 管理頁：稽核紀錄。
+- 設定頁原本沒有路由（進不去），現已加入導覽列並重寫。
+- Logo 與圖示：新設計的 icon.svg、logo.svg、favicon.ico、PWA 192/512、maskable、apple-touch-icon。
+
+### 升級注意
+- 新增 migration `0012`（自動執行）。
+- 換了 embedding 模型或維度後，請在設定頁按「重新嵌入」。
+- 大檔分段上傳需要物件儲存的 CORS 設定 `ExposeHeaders: ETag`。
+- Python 需要瀏覽器能連到 cdn.jsdelivr.net，且要有開著的 OrbitMind 分頁。
+
+### 設定頁小修（2026-12-26）
+- 供應商選單顯示易懂名稱（例：「DuckDuckGo（免金鑰）」「自動（沿用聊天供應商的 embedding 模型）」），不再是原始代號。
+- 模型供應商欄位與自訂 HTTP 標頭加上標籤，填入值後仍看得出每欄是什麼。
+
+### 移除中文介面（2026-12-26）
+- 介面恢復為僅英文：移除 zh-TW 語系檔、設定頁的語言選單與瀏覽器語言偵測；`Locale` 型別回到 `"en"`（保留 `registerLocale` 以便日後擴充）。
+
+### 模型供應商設定簡化（2026-12-26）
+- 每個供應商只有：名稱、Base URL、API key、啟用的模型。
+- API key 直接貼上，儲存時自動加密進保管庫（綁定 Base URL 的主機），設定 API 不會回傳金鑰，只回 `hasKey`。
+- 「Fetch models」自動從供應商拉取模型清單（OpenAI 相容 `/models`、Anthropic、Gemini），勾選要啟用的模型；拉不到時可手動輸入。已存的 key 可直接用來重新拉取。
+- API 格式依 Base URL 自動判斷（anthropic / generativelanguage / 其他皆視為 OpenAI 相容）。
+- 預設模型與聊天頁的模型改為下拉選單，只列出已啟用的模型。
+- 移除供應商的 ID、API 格式、價格、embedding 模型欄位（舊設定中的值仍保留、仍生效）。
+
+---
+
+## v0.2.0（2026-12-25）程式碼審查修正
+
+依審查報告由嚴重到低風險全部修復。驗證結果：
+- `server` 型別檢查通過，測試 77 項全過（含真實 Postgres + pgvector + pg_trgm 的整合測試：全新資料庫遷移、驗證、核准流程、排程、任務、KB、記憶、備份還原）
+- `web` 型別檢查與 `vite build` 通過，Markdown XSS 測試 10 項全過
+- 打包後的 `server/dist/index.js` 實際啟動、遷移、提供前端，並確認未登入會回 401、路徑穿越會回 404、回應帶 CSP
+
+### 🔴 嚴重
+
+| # | 問題 | 修復 |
+|---|---|---|
+| 1 | API 完全沒驗證 | 新增 `authMiddleware`，保護所有 `/api/*`（白名單只有 health 與 auth 端點）；JWT 綁定密碼指紋，改密碼會讓所有舊 session 失效；登入失敗指數退避；非同源的寫入請求一律 403（CSRF） |
+| 2 | 密碼雜湊外洩、可被覆寫 | `GET /api/settings` 移除 `ownerAuth`；`PUT` 改成 zod `.strict()` 驗證後合併，不能設定 `ownerAuth`；新增 `/api/auth/password` 改密碼端點；`/setup` 用 `ON CONFLICT DO NOTHING` 防止競態 |
+| 3 | `/api/chat/run` 任意執行工具 | 權限只從已儲存的 對話→專案→全域 policy 取得，忽略請求帶的 `permissionMode` |
+| 4 | 核准形同虛設 | 新增 `approvals.ts`：寫入 approvals 表、等待擁有者核准或逾時（逾時=拒絕、狀態改 expired）；MCP 工具改走同一套 `gateTool`；subagent 繼承父 policy，深度上限 2 |
+| 5 | 全新部署起不來 | 新增 `0000_base_tables` 建立所有表；每個 migration 拆成單句（相容 Neon HTTP）；失敗會指出是哪一句 |
+| 6 | 聊天 XSS | 改用 marked + DOMPurify + highlight.js + KaTeX + Mermaid（strict）；只允許 http(s)/mailto/相對連結；外部連結加 `noopener`；回應加 CSP |
+| 7 | SSRF 可繞過 | 新的 `safeFetch`：手動跟隨轉址並逐跳檢查、undici 連線時再次檢查 DNS（擋 rebinding）、補齊 IPv4-mapped／NAT64／6to4／多播／保留網段、回應大小上限、`ALLOW_PRIVATE_NETWORK` 在 production 無效 |
+| 8 | Secret 沒有網域限制 | 至少綁一個網域才能建立；空清單永遠不注入；回應中的密鑰值會被遮蔽；帶密鑰的請求拒絕跨來源轉址 |
+
+### 🟠 高
+
+| # | 問題 | 修復 |
+|---|---|---|
+| 1 | 前後端契約不符 | ChatPage 改送 `prompt`、用 `navigate` 建立新對話、完成後從伺服器重新載入訊息（含工具卡片、推理）、顯示錯誤、可中止；另外修了 KB 上傳（原本送 `chunks`）、備份列表（`key` vs `storageKey`）、設定頁會清掉其他設定、技能新增（原本只 update）、上傳按鈕包在 label 裡點不開 |
+| 2 | 備份不能用 | 明確的表名對照（啟動時自檢）、還原依 FK 順序、pg 下包在交易內、先自動做一份安全備份、時間欄位還原成 Date、重建 pgvector 欄位、只能還原已登記的 backups key |
+| 3 | 多輪 tool calling 失敗 | 統一的 `ChatMessage`（tool_calls / tool_call_id）；OpenAI 帶 `stream_options.include_usage` 並讀到 `[DONE]`；Anthropic 送 tools、解析 tool_use／input_json_delta、合併角色、正確 usage；Gemini 用 functionDeclarations／functionCall／functionResponse 與 systemInstruction；共用 SSE 解析器 |
+| 4 | 歷史取錯段 | 取最新 60 則再反轉；自動修復孤兒 tool 訊息 |
+| 5 | 預設模型用不到 | `resolveModel`：覆寫→agent→對話→專案→全域預設，支援 `provider:model` |
+| 6 | 排程器 | 建立時計算 `next_run` 並驗證；用條件式 UPDATE 認領（不需 session lock，Neon/pg 都正確，測試驗證兩個並發 tick 只會跑一次）；重寫 cron：標準 Sunday=0、7=週日、名稱、dom/dow OR、依時區星期、DST 前進／回撥處理、逐日掃描（稀疏排程毫秒級） |
+| 7 | 任務佇列沒人執行 | 排程 tick 會認領 queued 任務（依相依、優先序、per-agent 併發上限），透過 agent loop 執行並寫回結果；重啟遺留的 running 任務會標為失敗；可取消；優雅關機會等待 |
+| 8 | 用量與花費上限無效 | 每次 LLM 呼叫寫入 usage（依 provider `pricing` 算成本），每步之前檢查上限；月份查詢補上上界 |
+| 9 | KB 英文搜不到 | 入庫與查詢用同一個 tokenizer（英文字＋CJK bigram）；查詢會產生 embedding；真正的 RRF（兩路各自排名、k=60、FULL OUTER JOIN）；範圍＝全域＋專案；任意維度向量＋384/768/1024/1536 的分維度 HNSW 索引；批次寫入；失敗會清掉孤兒文件；可選 reranker |
+| 10 | 缺 `pg`、無 lockfile | 加上 `pg`、`undici`，產生 `pnpm-lock.yaml`，Dockerfile 只用 `--frozen-lockfile` |
+
+### 🟡 中
+
+- 路徑檢查改用 `path.relative` ＋ realpath（擋 `/workspace-evil` 與 symlink 逃逸），`.versions/` 保留不可直接存取
+- Dockerfile 建立 `/workspace` 並交給 `node` 使用者；執行階段只帶需要的模組；compose 必填變數缺少時直接報錯
+- `config.ts` 啟動檢查：`SESSION_SECRET`／`ENCRYPTION_KEY` ≥ 32 字元
+- CORS 預設同源，只對 `WEB_ORIGIN` 白名單開放
+- 所有寫入端點用 zod 白名單驗證（不能塞 `id` 等欄位）
+- MCP：補上 `initialize` 握手與 `Mcp-Session-Id`；SSE 傳輸改成從串流收回應；工具名稱去衝突並保存遠端真名；token 從 vault 讀取；OrbitMind 自己的 MCP server 掛在 `/api/mcp-server`（需登入、走核准）
+- 檔案版本：覆寫／編輯／刪除前快照到 `.versions/`，新增版本列表與還原 API
+- memory：儲存時產生 embedding，依範圍（全域／專案／對話）做向量搜尋，退回關鍵字
+- 前端以 `/api/auth/status` 判斷登入，401 自動回到登入畫面
+- Workers：多輸出 `dist/app.js`，wrapper 含 migrations 與 Cron Trigger
+- Neon 新版驅動改用 `sql.query()`
+
+### ⚪ 低
+
+- 測試修正（migration id）並新增：安全、cron、adapter、API 整合、任務／KB／記憶、MCP 雙傳輸 e2e、前端 XSS
+- schema 與遷移對齊（`0011`），補上索引
+- 移除重複的 `nextCronRun`；Intl 用 `hourCycle: "h23"`
+- `objectUrl` 逐段編碼並驗證 key；上傳 key 限制在 `files/` 下
+- 移除 `code_run_outputs/` 和重複的 `workspace/` 資料夾
+- QuickJS 的 `console.log` 輸出全部參數、限制輸出量與堆疊；web_search 按結果區塊解析
+- server `tsconfig` 改為 Bundler 解析（原本型別檢查會報上百個錯）
+- 靜態檔：正確處理編碼路徑、缺少的資源回 404、assets 長快取、PWA 不攔截 `/api`
+- README／ARCHITECTURE 改成與實作一致（移除未實作的 Pyodide、PDF/DOCX 等說法）
+
+### 升級注意
+
+- `.env` 的 `SESSION_SECRET`、`ENCRYPTION_KEY` 必須 ≥ 32 字元，否則不會啟動
+- 既有 vault secret 若 `allowedDomains` 為空，將無法再被注入，需要重新綁定網域
+- 每週排程格式為 `DOW HH:MM`（0=週日），cron 的星期改為標準語意（原本會差一天）
+- 對話預設 `permissionMode` 為 `inherit`（沿用專案／全域設定）
+- 啟動指令：`docker compose -f platform-docker/docker-compose.yml --env-file .env up --build -d`

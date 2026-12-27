@@ -1,0 +1,81 @@
+import { eq } from "drizzle-orm";
+import { getDb } from "../db/client";
+import { mcpConnections } from "../db/schema";
+import { resolveSecretInternal } from "../vault";
+import { createMCPClient, type MCPClient } from "./client";
+import type { MCPConnection } from "@orbitmind/shared";
+
+type Row = typeof mcpConnections.$inferSelect;
+
+export function rowToConnection(row: Row): MCPConnection {
+  return {
+    id: row.id,
+    name: row.name,
+    transport: row.transport as "http" | "sse",
+    url: row.url,
+    headers: (row.headers as Record<string, string>) ?? {},
+    oauth: (row.oauth as { enabled: boolean; accessTokenRef?: string }) ?? { enabled: false },
+    enabled: row.enabled,
+    tools: (row.tools as string[]) ?? [],
+  };
+}
+
+/** Build a client for a stored connection. The OAuth/bearer token is read
+ *  from the vault by name (`oauth.accessTokenRef`), never from env. */
+export async function clientForRow(row: Row): Promise<MCPClient> {
+  const conn = rowToConnection(row);
+  const ref = conn.oauth?.accessTokenRef;
+  const accessToken = conn.oauth?.enabled && ref ? await resolveSecretInternal(ref) : undefined;
+  return createMCPClient(conn, { accessToken: accessToken || undefined });
+}
+
+export async function clientForId(id: string): Promise<{ client: MCPClient; row: Row } | null> {
+  const [row] = await getDb().select().from(mcpConnections).where(eq(mcpConnections.id, id));
+  if (!row) return null;
+  return { client: await clientForRow(row), row };
+}
+
+export interface ExposedMCPTool {
+  /** Name shown to the model: unique, [A-Za-z0-9_-], ≤ 64 chars. */
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  connectionId: string;
+  /** The tool's real name on the remote server. */
+  remoteName: string;
+}
+
+function sanitize(s: string): string {
+  return s.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+/** List tools from every enabled connection with collision-free names. */
+export async function loadExposedMCPTools(reserved: Set<string> = new Set()): Promise<ExposedMCPTool[]> {
+  const rows = await getDb().select().from(mcpConnections).where(eq(mcpConnections.enabled, true));
+  const used = new Set(reserved);
+  const out: ExposedMCPTool[] = [];
+  await Promise.all(rows.map(async (row) => {
+    let client: MCPClient | null = null;
+    try {
+      client = await clientForRow(row);
+      const tools = await client.listTools();
+      for (const t of tools) {
+        let name = `mcp_${sanitize(row.name)}_${sanitize(t.name)}`.slice(0, 60);
+        for (let n = 2; used.has(name); n++) name = `${name.slice(0, 57)}_${n}`;
+        used.add(name);
+        out.push({
+          name,
+          description: `[MCP: ${row.name}] ${t.description ?? ""}`.slice(0, 1024),
+          inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object", properties: {} },
+          connectionId: row.id,
+          remoteName: t.name,
+        });
+      }
+    } catch (e) {
+      console.error(`[mcp] connection '${row.name}' failed:`, (e as Error).message);
+    } finally {
+      await client?.close().catch(() => {});
+    }
+  }));
+  return out;
+}
