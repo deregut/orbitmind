@@ -9,7 +9,7 @@ version history, a knowledge base with hybrid search, memory, Skills, MCP,
 an agent console, scheduled tasks, a usage dashboard, a secrets vault, and
 one-click backup/restore — all on a single port.
 
-Current version: **0.5.1** (see [CHANGES.md](CHANGES.md); Settings shows
+Current version: **0.5.2** (see [CHANGES.md](CHANGES.md); Settings shows
 whether a newer [release](https://github.com/dogbro2/orbitmind/releases) exists).
 
 **Data layer 100% Neon:** Postgres (serverless, pgvector + tsvector) for the

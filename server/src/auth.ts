@@ -111,9 +111,20 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 export function isAllowedOrigin(c: Context): boolean {
   const origin = c.req.header("origin");
   if (!origin) return true; // non-browser client (curl, server-to-server)
-  const self = new URL(c.req.url).origin;
-  const allowed = new Set([self, ...getEnvConfig().webOrigins]);
-  return allowed.has(origin.replace(/\/$/, ""));
+  const clean = origin.replace(/\/$/, "");
+  if (getEnvConfig().webOrigins.includes(clean)) return true;
+  // Same site: the browser's Origin host matches the host it requested. Behind
+  // a reverse proxy or a hosting platform the server sees an internal URL
+  // (http://10.0.0.5:3000), so compare against the Host / X-Forwarded-Host
+  // headers the browser's request arrived with, not only c.req.url.
+  let originHost: string;
+  try { originHost = new URL(clean).host.toLowerCase(); } catch { return false; }
+  const hosts = [
+    new URL(c.req.url).host,
+    c.req.header("host"),
+    ...(c.req.header("x-forwarded-host") ?? "").split(","),
+  ].map((h) => (h ?? "").trim().toLowerCase()).filter(Boolean);
+  return hosts.includes(originHost);
 }
 
 // ---------- login throttling ----------

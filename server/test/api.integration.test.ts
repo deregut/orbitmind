@@ -90,6 +90,16 @@ describe.skipIf(!hasDb)("HTTP API (auth, permissions, approvals, schedules, back
     expect(res.status).toBe(403);
   });
 
+  it("accepts same-site requests behind a reverse proxy", async () => {
+    // The server sees http://localhost (internal); the browser is on https://orbit.example.com.
+    const viaHost = await call("/api/projects", { method: "POST", json: { name: "proxy-a" }, headers: { origin: "https://orbit.example.com", host: "orbit.example.com" } });
+    expect(viaHost.status).toBe(200);
+    const viaForwarded = await call("/api/projects", { method: "POST", json: { name: "proxy-b" }, headers: { origin: "https://orbit.example.com", "x-forwarded-host": "orbit.example.com" } });
+    expect(viaForwarded.status).toBe(200);
+    const evil = await call("/api/projects", { method: "POST", json: { name: "x" }, headers: { origin: "https://evil.example", "x-forwarded-host": "orbit.example.com" } });
+    expect(evil.status).toBe(403);
+  });
+
   it("validates request bodies (no mass assignment)", async () => {
     const res = await call("/api/projects", { method: "POST", json: { name: "p", id: "00000000-0000-0000-0000-000000000000", bogus: 1 } });
     expect(res.status).toBe(200);
