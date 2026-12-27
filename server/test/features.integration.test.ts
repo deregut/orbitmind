@@ -264,7 +264,8 @@ describe.skipIf(!hasDb)("new features", () => {
   });
 
   it("auto-summarizes history beyond the window", async () => {
-    await setSettings({ memory: { enabled: false, topK: 5, autoExtract: false, autoSummarize: true } });
+    // 31 turns = 62 messages: past a 60-message window.
+    await setSettings({ memory: { enabled: false, topK: 5, autoExtract: false, autoSummarize: true }, agent: { historyMessages: 60 } });
     let system = "";
     script = (msgs) => msgs.length === 1 && String((msgs[0] as { content: string }).content).startsWith("Previous summary")
       ? { text: "SUMMARY: user talked about apples" }
@@ -278,6 +279,6 @@ describe.skipIf(!hasDb)("new features", () => {
     expect(system).toContain("SUMMARY: user talked about apples");
     const [conv] = await getDb().select().from(conversations).where(eq(conversations.id, id));
     expect(conv!.summary).toContain("apples");
-    await setSettings({});
+    await setSettings({ agent: {} });
   }, 60_000);
 });

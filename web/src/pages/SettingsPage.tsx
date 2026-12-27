@@ -5,6 +5,8 @@ import { Button } from "../components/ui/button";
 import { Card, CardHeader } from "../components/ui/card";
 import { Input, Textarea } from "../components/ui/input";
 import { Select } from "../components/ui/select";
+import { PermissionSelect } from "../components/PermissionSelect";
+import { AGENT_DEFAULTS, type AgentLimits } from "@orbitmind/shared";
 
 interface ProviderConfig {
   id: string;
@@ -36,6 +38,7 @@ interface Settings {
   kb?: { enabled: boolean; global: boolean; topK: number; chunkSize?: number; chunkOverlap?: number };
   memory?: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean };
   spendCap?: { daily: number; monthly: number; warningPct?: number };
+  agent?: AgentLimits;
   locale?: string;
   search?: ServiceCfg;
   embedding?: ServiceCfg;
@@ -116,6 +119,7 @@ export function SettingsPage() {
         kb: s.kb,
         memory: s.memory,
         spendCap: s.spendCap,
+        agent: s.agent ?? {},
         locale: s.locale ?? "en",
         search: clean(s.search),
         embedding: clean(s.embedding),
@@ -172,13 +176,36 @@ export function SettingsPage() {
         <CardHeader>{t("settings.general")}</CardHeader>
         <div className="grid md:grid-cols-2 gap-3">
           <Field label={t("settings.permissions")}>
-            <Select className="w-full" value={s.permissionMode ?? "ask"} onChange={(e) => up({ permissionMode: e.target.value })}>
-              <option value="ask">{t("settings.permAsk")}</option>
-              <option value="auto">{t("settings.permAuto")}</option>
-              <option value="deny">{t("settings.permDeny")}</option>
-            </Select>
+            <PermissionSelect inherit={false} value={s.permissionMode ?? "ask"}
+              onChange={(v) => { if (v !== "root" || window.confirm(t("perm.rootConfirm"))) up({ permissionMode: v }); }} />
           </Field>
         </div>
+      </Card>
+
+      <Card>
+        <CardHeader>{t("settings.agentLimits")}</CardHeader>
+        <div className="grid md:grid-cols-3 gap-3">
+          {([
+            ["maxSteps", 1, 1000], ["taskMaxSteps", 1, 1000], ["subagentMaxSteps", 1, 200],
+            ["maxOutputTokens", 256, 200000], ["contextChars", 20000, 4000000], ["historyMessages", 10, 2000],
+            ["llmRetries", 0, 10],
+          ] as const).map(([k, min, max]) => (
+            <Field key={k} label={t(`settings.${k}`)}>
+              <Input type="number" min={min} max={max} placeholder={String(AGENT_DEFAULTS[k])}
+                value={s.agent?.[k] ?? ""}
+                onChange={(e) => {
+                  const n = e.target.value === "" ? undefined : Math.max(min, Math.min(max, Math.floor(Number(e.target.value))));
+                  up({ agent: { ...(s.agent ?? {}), [k]: Number.isFinite(n) ? n : undefined } });
+                }} />
+            </Field>
+          ))}
+          <label className="flex items-center gap-2 text-sm md:col-span-3">
+            <input type="checkbox" checked={s.agent?.continueOnDisconnect ?? AGENT_DEFAULTS.continueOnDisconnect}
+              onChange={(e) => up({ agent: { ...(s.agent ?? {}), continueOnDisconnect: e.target.checked } })} />
+            {t("settings.continueOnDisconnect")}
+          </label>
+        </div>
+        <p className="mt-2 text-xs text-slate-500">{t("settings.agentLimitsHint")}</p>
       </Card>
 
       <Card>

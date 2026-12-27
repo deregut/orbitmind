@@ -13,12 +13,20 @@ interface OpenAIResponseChunk {
   usage?: { prompt_tokens: number; completion_tokens: number } | null;
 }
 
+function hostOf(url: string): string {
+  try { return new URL(url).hostname; } catch { return ""; }
+}
+
 /** OpenAI Chat Completions (and any OpenAI-compatible endpoint). */
 export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
   return {
     id: "openai",
     async chat(opts, emit) {
       const base = (cfg.baseUrl || "https://api.openai.com/v1").replace(/\/$/, "");
+      const official = /(^|\.)openai\.com$/i.test(hostOf(base)) || /\.openai\.azure\.com$/i.test(hostOf(base));
+      // o-series / GPT-5 reasoning models take max_completion_tokens and only
+      // the default temperature.
+      const reasoningModel = /^(o\d|gpt-5)/i.test(opts.model.replace(/^.*\//, ""));
       const messages: unknown[] = [
         ...(opts.system ? [{ role: "system", content: opts.system }] : []),
         ...opts.messages.map((m) => {
@@ -26,6 +34,10 @@ export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
             return {
               role: "assistant",
               content: m.content || null,
+              // Thinking models on OpenAI-compatible APIs (DeepSeek, Kimi,
+              // Qwen…) reject a tool-call turn whose reasoning was dropped.
+              // OpenAI itself does not accept the field.
+              ...(m.reasoning && !official ? { reasoning_content: m.reasoning } : {}),
               tool_calls: m.tool_calls.map((tc) => ({
                 id: tc.id,
                 type: "function",
@@ -53,8 +65,9 @@ export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
           model: opts.model,
           messages,
           tools,
-          temperature: opts.temperature ?? 0.7,
-          max_tokens: opts.maxTokens,
+          ...(reasoningModel
+            ? { max_completion_tokens: opts.maxTokens }
+            : { temperature: opts.temperature ?? 0.7, max_tokens: opts.maxTokens }),
           stream: true,
           stream_options: { include_usage: true },
         }),

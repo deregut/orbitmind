@@ -69,5 +69,14 @@ Import the repo; no settings to change. `/api/*` runs in
 ## Notes for all serverless platforms
 
 - Migrations run automatically on the first request.
-- Function time limits apply (Vercel 60 s as configured, Netlify 26 s for
-  normal functions). Long agent tasks are better on Docker.
+- Function time limits apply (Vercel up to 300 s as configured in
+  `vercel.json`, lower if your plan caps it; Netlify about 26 s for normal
+  functions and 30 s for scheduled ones). A chat turn or task that outlives
+  the limit is cut off by the platform: the conversation then ends with a
+  note, and replying "continue" picks up from there.
+- Runs that keep going after the browser disconnects, re-attaching to a run
+  from another tab, and cancelling a running task work in the Docker /
+  Node deployment, where one process owns the run. Long or unattended agent
+  tasks belong there.
+- A task still marked running after `STALE_TASK_MINUTES` (default 360) is
+  recorded as interrupted.

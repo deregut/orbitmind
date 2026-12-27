@@ -256,7 +256,9 @@ const handlers: Record<string, ToolHandler> = {
 
   subagent: async (input, ctx) => {
     if (!ctx.runSubagent) return "Subagent unavailable.";
-    return ctx.runSubagent(str(input.task), num(input.maxSteps, 5, 1, 8));
+    // Omitted → Settings default (agent.subagentMaxSteps).
+    const steps = input.maxSteps === undefined || input.maxSteps === null ? undefined : num(input.maxSteps, 20, 1, 200);
+    return ctx.runSubagent(str(input.task), steps);
   },
   todo: async (input) => {
     const items = Array.isArray(input.items) ? (input.items as Array<Record<string, unknown>>) : [];

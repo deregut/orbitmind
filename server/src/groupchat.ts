@@ -104,7 +104,7 @@ export async function postGroupMessage(
     const conversationId = await backingConversation(chatId, agent);
     const input = unseenFor(agent, await history(), participants) + (extra ? `\n\n${extra}` : "");
     const res = await runAgentTurn({
-      conversationId, agentId: agent.id, userInput: input, maxSteps: 8, signal: opts.signal,
+      conversationId, agentId: agent.id, userInput: input, kind: "chat", signal: opts.signal,
       onEvent: (event) => emit({ type: "agent_event", agentId: agent.id, event }),
     });
     const [msg] = await db.insert(groupChatMessages).values({

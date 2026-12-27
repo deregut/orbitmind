@@ -27,7 +27,7 @@ export const conversations = pgTable("conversations", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   archived: boolean("archived").notNull().default(false),
   model: text("model").notNull(),
-  permissionMode: text("permission_mode").notNull().default("auto"),
+  permissionMode: text("permission_mode").notNull().default("inherit"),
   permission: jsonb("permission").notNull().default({}),
   rootMessageIds: jsonb("root_message_ids").notNull().default([]),
   /** Leaf of the branch currently shown / continued. */
@@ -63,7 +63,7 @@ export const projects = pgTable("projects", {
   name: text("name").notNull(),
   instructions: text("instructions").notNull().default(""),
   defaultModel: text("default_model").notNull(),
-  defaultPermissionMode: text("default_permission_mode").notNull().default("auto"),
+  defaultPermissionMode: text("default_permission_mode").notNull().default("inherit"),
   permission: jsonb("permission").notNull().default({}),
   filesRoot: text("files_root"),
   kbConfig: jsonb("kb_config"),
@@ -175,6 +175,10 @@ export const agents = pgTable("agents", {
   systemPrompt: text("system_prompt"),
   tools: jsonb("tools").notNull().default([]),
   enabled: boolean("enabled").notNull().default(true),
+  /** Permission for this agent's runs; "inherit" = project, then Settings. */
+  permissionMode: text("permission_mode").notNull().default("inherit"),
+  /** Step budget per run; null = Settings → agent.taskMaxSteps. */
+  maxSteps: integer("max_steps"),
   /** sha256 of the bearer token other agents use to call this one over A2A (null = not exposed). */
   a2aTokenHash: text("a2a_token_hash"),
 });
