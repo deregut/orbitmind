@@ -1,5 +1,47 @@
 # 更新紀錄
 
+## 未發佈：上下文壓縮、模型參數、專案資料夾
+
+### 上下文自動壓縮
+- 每個模型有上下文窗口（供應商設定可填，沒填就依模型名稱推測，例如 Claude 200K、Gemini 1M、DeepSeek 128K）。
+- 每次呼叫後用供應商實際回報的 input tokens 校正估算；下一次呼叫預估會超過窗口的 90%（設定可調 50–98%）時，先讓模型把較早的步驟寫成摘要（目標、已完成、事實、決定、剩下的工作），使用者這回合的原始需求原文保留，再用摘要取代舊內容。
+- 摘要存進對話（role `summary`），之後的回合直接從摘要接著跑，不會又把整段歷史塞回去。
+- 聊天畫面顯示「Context compacted 117K → 9K tokens」，可展開看摘要；執行中也會即時出現。
+- 摘要失敗或供應商回報超長時，才退回截短舊工具輸出；字元預算改成選填（0 = 依 token 窗口）。
+
+### 規範模型行為
+- 設定新增「Rules for every agent」：全域規則加進每個 Agent 的系統提示。
+- 系統提示改成疊加：Agent 自己的提示（沒有就用預設身分）→ 全域規則 → 專案指示。之前 Agent 有提示時專案指示會被丟掉。
+
+### 模型參數
+- 溫度、Top P、推理強度（reasoning effort）、思考預算（thinking budget）可在設定、專案、Agent、對話四層設定，逐欄位繼承，最具體的一層優先；聊天頁標題列有「Parameters」。
+- 各家只送支援的參數：OpenAI o 系列／GPT-5 送 `reasoning_effort` 不送溫度；Claude 開思考時送 `thinking`、自動調高 `max_tokens`、不同時送溫度和 top_p，並回傳帶簽章的 thinking 區塊（多步工具呼叫必要）；Gemini 3 用 thinking level、2.5 用 thinking budget。
+
+### 用量顯示
+- 每輪回覆下方顯示步數、輸入／輸出 tokens、花費和這輪最後一次呼叫的上下文使用率（例如 context 9.5K / 128K）。執行中不即時跳數字。
+
+### Python 不用開瀏覽器
+- `code_run` 的 Python 改在伺服器用 Pyodide 執行，每次一個新的子程序：Node permission 模式（只能讀 Pyodide 檔案、只能寫套件快取、不能開程序或 worker）、禁止字串產生程式碼（Python 透過 `js.eval` 碰不到 Node）、網路只允許 Pyodide 套件 CDN、擋 `process.kill` 等、逾時與記憶體上限。numpy、pandas 等照常依 import 自動載入。
+- 伺服器沒有 Pyodide（或設 `CODE_RUN_PYTHON=browser`）時才交給開著的分頁。Docker 映像加裝 `pyodide@0.27.2`。
+
+### 多實例
+- 新增 `agent_runs` 表（migration 0015）：同一對話跨實例只能有一個執行、心跳判斷存活（30 秒沒心跳視為失效可接手）、停止請求透過資料表傳給持有執行的實例。
+- 連到別台實例的使用者也能接回進度：每幾秒刷新已存的訊息、顯示待核准項目，跑完自動結束。
+
+### 專案資料夾
+- 建專案時自動建立專屬資料夾 `projects/<名稱>-<id>`（名稱沒有英數字時用 `projects/<id>`），表單移除「檔案目錄」欄位；舊專案由 migration 0016 補上，沒資料夾的專案在 Agent 第一次用檔案工具時也會補上。
+- 側邊欄移除 Files；每個專案卡片有「Files」，只列這個專案的檔案，上傳也放進專案資料夾，ZIP 下載只含該專案。
+
+### 其他
+- MCP：同一回合內每個伺服器只連一次並重複使用（之前每次呼叫都重連），工具清單快取 60 秒。
+- 子代理建立的對話不再出現在聊天列表。
+- 自動記憶可選存放位置：專案內的對話存到專案（預設）、一律全域、或只存專案。
+
+### 測試
+- 新增 `test/context-params.test.ts`、`test/context.integration.test.ts` 與 API 測試（多實例協調、專案資料夾、檔案依專案列出、子代理對話隱藏）、伺服器 Python 測試。伺服器 126 項、前端 17 項通過，typecheck、build 通過；Chromium 實際檢查聊天頁（壓縮卡片、用量列、Parameters 視窗）、設定頁、專案頁與專案檔案頁。
+
+---
+
 ## 未發佈：長任務與權限修正
 
 ### 長任務不再幾步就停

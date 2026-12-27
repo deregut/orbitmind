@@ -31,7 +31,9 @@ interface Version { version: number; size: number; createdAt: string }
 const PART_SIZE = 16 * 1024 * 1024;      // 16 MiB parts
 const MULTIPART_THRESHOLD = 64 * 1024 * 1024;
 
-export function FilesPage() {
+/** One project's files (its own folder in the workspace). */
+export function FilesPage({ projectId, title }: { projectId?: string; title?: string } = {}) {
+  const q = projectId ? `projectId=${encodeURIComponent(projectId)}` : "";
   const [files, setFiles] = useState<FileRow[]>([]);
   const [uploading, setUploading] = useState("");
   const [error, setError] = useState("");
@@ -39,17 +41,18 @@ export function FilesPage() {
   const [preview, setPreview] = useState<{ file: FileRow; kind: PreviewKind; text?: string; html?: string } | null>(null);
 
   const [objectStorage, setObjectStorage] = useState(true);
-  const load = () => api.get<FileRow[]>("/api/files").then(setFiles).catch(() => {});
+  const load = () => api.get<FileRow[]>(`/api/files${q ? `?${q}` : ""}`).then(setFiles).catch(() => {});
   useEffect(() => {
     load();
     api.get<{ objectStorage: boolean }>("/api/files/storage").then((r) => setObjectStorage(r.objectStorage)).catch(() => {});
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
 
   const uploadOne = async (file: File) => {
     if (!objectStorage) {
       // No S3 configured: stream the file straight into the workspace volume.
       setUploading(file.name);
-      const res = await fetch(`/api/files/upload?name=${encodeURIComponent(file.name)}`, {
+      const res = await fetch(`/api/files/upload?name=${encodeURIComponent(file.name)}${q ? `&${q}` : ""}`, {
         method: "POST", body: file, credentials: "include",
         headers: { "content-type": file.type || "application/octet-stream" },
       });
@@ -83,7 +86,7 @@ export function FilesPage() {
       const put = await fetch(url, { method: "PUT", body: file, headers: { "content-type": mime } });
       if (!put.ok) throw new Error(`Upload failed (${put.status})`);
     }
-    await api.post("/api/files/meta", { name: file.name, mime, size: file.size, storageKey: key });
+    await api.post("/api/files/meta", { name: file.name, mime, size: file.size, storageKey: key, projectId: projectId ?? null });
   };
 
   const upload = async (list: FileList) => {
@@ -135,9 +138,9 @@ export function FilesPage() {
   return (
     <div className="p-6 max-w-4xl mx-auto">
       <div className="flex items-center justify-between mb-5">
-        <h1 className="text-xl font-semibold">{t("nav.files")}</h1>
+        <h1 className="text-xl font-semibold">{title ?? t("nav.files")}</h1>
         <div className="flex items-center gap-2">
-        {files.length > 0 && <a href="/api/files/zip" download className="inline-flex items-center h-9 px-4 rounded-lg border border-ink-700 text-sm hover:bg-ink-800">{t("files.downloadZip")}</a>}
+        {files.length > 0 && <a href={`/api/files/zip${q ? `?${q}` : ""}`} download className="inline-flex items-center h-9 px-4 rounded-lg border border-ink-700 text-sm hover:bg-ink-800">{t("files.downloadZip")}</a>}
         <label className={`cursor-pointer inline-flex items-center h-9 px-4 rounded-lg bg-accent text-white text-sm font-medium hover:opacity-90 ${uploading ? "opacity-50 pointer-events-none" : ""}`}>
           {uploading ? `${t("files.uploading")} ${uploading}` : t("files.upload")}
           <input type="file" multiple className="hidden" disabled={!!uploading}

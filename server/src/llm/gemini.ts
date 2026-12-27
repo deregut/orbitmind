@@ -1,4 +1,4 @@
-import { type LLMAdapter, type AdapterContext, type ChatMessage, sseData, providerError } from "./adapters";
+import { type LLMAdapter, type AdapterContext, type ChatMessage, type LLMRunOptions, sseData, providerError } from "./adapters";
 
 interface GeminiPart {
   text?: string;
@@ -50,6 +50,19 @@ export function toGeminiContents(messages: ChatMessage[]): Array<{ role: "user" 
   return out;
 }
 
+/** Gemini 3 takes a thinking level, Gemini 2.5 a thinking budget. */
+export function geminiGenerationConfig(opts: LLMRunOptions): Record<string, unknown> {
+  const cfg: Record<string, unknown> = { temperature: opts.temperature ?? 0.7, maxOutputTokens: opts.maxTokens };
+  if (opts.topP !== undefined) cfg.topP = opts.topP;
+  const gen3 = /gemini-3/i.test(opts.model);
+  if (gen3 && opts.reasoningEffort) {
+    cfg.thinkingConfig = { thinkingLevel: opts.reasoningEffort === "high" || opts.reasoningEffort === "medium" ? "high" : "low" };
+  } else if (!gen3 && opts.thinkingBudget !== undefined) {
+    cfg.thinkingConfig = { thinkingBudget: Math.floor(opts.thinkingBudget) };
+  }
+  return cfg;
+}
+
 export function geminiAdapter(cfg: AdapterContext): LLMAdapter {
   return {
     id: "gemini",
@@ -65,7 +78,7 @@ export function geminiAdapter(cfg: AdapterContext): LLMAdapter {
           tools: opts.tools?.length
             ? [{ functionDeclarations: opts.tools.map((t) => ({ name: t.name, description: t.description, parameters: toGeminiSchema(t.parameters) })) }]
             : undefined,
-          generationConfig: { temperature: opts.temperature ?? 0.7, maxOutputTokens: opts.maxTokens },
+          generationConfig: geminiGenerationConfig(opts),
         }),
         signal: opts.signal,
       });

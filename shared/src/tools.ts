@@ -146,7 +146,7 @@ export const BUILTIN_TOOLS: ToolDefinition[] = [
   },
   {
     name: "code_run",
-    description: "Run code. language \"javascript\": server sandbox (QuickJS WASM, no network/filesystem). language \"python\": runs in the user's browser via Pyodide (numpy/pandas etc. auto-load from imports). Print results to stdout.",
+    description: "Run code. language \"javascript\": server sandbox (QuickJS WASM, no network/filesystem). language \"python\": server sandbox (Pyodide WASM, no network/filesystem; numpy/pandas etc. auto-load from imports). Print results to stdout.",
     parameters: {
       type: "object",
       properties: {

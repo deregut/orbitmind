@@ -24,6 +24,7 @@ import { effectiveRerank, rerankDocuments } from "../llm/rerank";
 import { embed } from "../providers/embedding";
 import { generateImage } from "../providers/image";
 import { resolveSecretInternal } from "../vault";
+import { runPythonOnServer, serverPythonAvailable, type PythonResult } from "./python";
 
 export interface ToolContext {
   /** Permission policy for tool gating. */
@@ -201,10 +202,16 @@ const handlers: Record<string, ToolHandler> = {
       return [out.stdout, out.result].filter(Boolean).join("\n") || "(no output)";
     }
     if (lang === "python" || lang === "py") {
+      // Server-side Pyodide first (no browser needed); an open tab is the
+      // fallback when the server has no Pyodide.
+      if (serverPythonAvailable()) {
+        const r = await runPythonOnServer(str(input.code), timeoutSec, ctx.signal).catch((e) => ({ error: (e as Error).message }) as PythonResult);
+        return [r.stdout, r.result ? `=> ${r.result}` : "", r.error ? `Error: ${r.error}` : ""].filter(Boolean).join("\n") || "(no output)";
+      }
       if (!ctx.runClientCode) return "Python is unavailable in this run.";
       return ctx.runClientCode("python", str(input.code), timeoutSec);
     }
-    return "code_run supports language \"javascript\" (server sandbox) or \"python\" (browser Pyodide).";
+    return "code_run supports language \"javascript\" or \"python\" (both run in a sandbox on the server).";
   },
 
   http_request: async (input) => {
@@ -343,8 +350,14 @@ export async function runTool(
 }
 
 async function projectFilesRoot(projectId: string): Promise<string | null> {
-  const [p] = await getDb().select({ filesRoot: projectsTable.filesRoot }).from(projectsTable).where(eq(projectsTable.id, projectId));
-  return p?.filesRoot ?? null;
+  const [p] = await getDb().select({ filesRoot: projectsTable.filesRoot, name: projectsTable.name }).from(projectsTable).where(eq(projectsTable.id, projectId));
+  if (!p) return null;
+  if (p.filesRoot?.trim()) return p.filesRoot;
+  // A project without a folder (created before folders were automatic, or
+  // restored from an old backup) gets one now instead of writing to the root.
+  const filesRoot = files.projectFolderFor(p.name, projectId);
+  await getDb().update(projectsTable).set({ filesRoot }).where(eq(projectsTable.id, projectId));
+  return filesRoot;
 }
 
 export { handlers };

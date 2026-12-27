@@ -353,6 +353,32 @@ const MIGRATIONS: Array<{ id: string; statements: string[] }> = [
       `ALTER TABLE projects ALTER COLUMN default_permission_mode SET DEFAULT 'inherit'`,
     ],
   },
+  {
+    // Generation parameters per level, and run coordination across instances.
+    id: "0015_generation_params_agent_runs",
+    statements: [
+      `ALTER TABLE conversations ADD COLUMN IF NOT EXISTS generation jsonb NOT NULL DEFAULT '{}'::jsonb`,
+      `ALTER TABLE projects ADD COLUMN IF NOT EXISTS generation jsonb NOT NULL DEFAULT '{}'::jsonb`,
+      `ALTER TABLE agents ADD COLUMN IF NOT EXISTS generation jsonb NOT NULL DEFAULT '{}'::jsonb`,
+      `CREATE TABLE IF NOT EXISTS agent_runs (
+        conversation_id uuid PRIMARY KEY,
+        instance_id text NOT NULL,
+        started_at timestamptz NOT NULL DEFAULT now(),
+        heartbeat_at timestamptz NOT NULL DEFAULT now(),
+        stop_requested boolean NOT NULL DEFAULT false
+      )`,
+    ],
+  },
+  {
+    // Every project has its own folder: projects/<name>-<id8>, like new ones.
+    id: "0016_project_folders",
+    statements: [
+      `UPDATE projects SET files_root = 'projects/' ||
+         COALESCE(NULLIF(trim(both '-' from left(regexp_replace(lower(name), '[^a-z0-9]+', '-', 'g'), 40)), '') || '-', '') ||
+         left(replace(id::text, '-', ''), 8)
+       WHERE files_root IS NULL OR trim(files_root) = ''`,
+    ],
+  },
 ];
 
 export const MIGRATION_IDS = MIGRATIONS.map((m) => m.id);

@@ -5,10 +5,11 @@ import { and, desc, eq } from "drizzle-orm";
 import { createAdapter, type LLMChunk, type ChatMessage, type ToolCallParam } from "./llm";
 import { loadSettings, resolveModel, providerApiType } from "./llm/config";
 import { runTool, getToolDefinitions, gateTool, type ToolContext } from "./tools";
-import { loadExposedMCPTools, clientForId, type ExposedMCPTool } from "./mcp/registry";
+import { loadExposedMCPTools, mcpSession, type ExposedMCPTool } from "./mcp/registry";
 import {
   policyFromMode, DEFAULT_POLICY, isPermissionMode, isUnattended, AGENT_DEFAULTS, MAX_STEPS_CAP,
-  type PermissionPolicy, type Settings, type AgentLimits,
+  contextWindowFor,
+  type PermissionPolicy, type Settings, type AgentLimits, type GenerationParams,
 } from "@orbitmind/shared";
 import { ProviderError } from "./llm/adapters";
 import { requestApproval, requestInteraction, type InteractionRow } from "./approvals";
@@ -40,8 +41,61 @@ export function agentLimits(settings: Settings | null | undefined): Required<Age
     historyMessages: pick("historyMessages"),
     llmRetries: pick("llmRetries"),
     continueOnDisconnect: pick("continueOnDisconnect"),
+    compactAt: Math.min(0.98, Math.max(0.5, pick("compactAt"))),
+    generation: pick("generation") ?? {},
+    rules: pick("rules") ?? "",
   };
 }
+
+/** Merge generation parameters field by field; later (more specific) wins. */
+export function mergeGeneration(...levels: Array<unknown>): GenerationParams {
+  const out: Record<string, unknown> = {};
+  for (const lvl of levels) {
+    if (!lvl || typeof lvl !== "object") continue;
+    for (const [k, v] of Object.entries(lvl as Record<string, unknown>)) {
+      if (v !== undefined && v !== null && v !== "") out[k] = v;
+    }
+  }
+  return out as GenerationParams;
+}
+
+/** Rough token count: CJK characters ≈ 1 token each, other text ≈ 4 chars a token. */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  const cjk = text.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/g)?.length ?? 0;
+  return Math.ceil(cjk + (text.length - cjk) / 4);
+}
+
+export function estimateMessagesTokens(msgs: ChatMessage[]): number {
+  let n = 0;
+  for (const m of msgs) {
+    n += 4 + estimateTokens(m.content ?? "") + estimateTokens(m.reasoning ?? "");
+    for (const tc of m.tool_calls ?? []) n += 8 + estimateTokens(tc.function.arguments ?? "") + estimateTokens(tc.function.name);
+  }
+  return n;
+}
+
+/** Where the transcript can be cut so the kept tail never starts with a
+ *  tool result whose call was summarized away. */
+export function safeCut(msgs: ChatMessage[], keepFrom: number): number {
+  let i = Math.max(0, Math.min(keepFrom, msgs.length));
+  while (i > 0 && msgs[i]?.role === "tool") i--;
+  return i;
+}
+
+/** Plain-text rendering of transcript messages for the summarizer. */
+export function transcriptForSummary(msgs: ChatMessage[], maxChars: number): string {
+  const lines = msgs.map((m) => {
+    if (m.role === "tool") return `TOOL RESULT (${m.name ?? "tool"}): ${m.content.slice(0, 1500)}`;
+    const calls = (m.tool_calls ?? []).map((tc) => `${tc.function.name}(${tc.function.arguments.slice(0, 400)})`).join(", ");
+    return `${m.role.toUpperCase()}: ${m.content.slice(0, 3000)}${calls ? `\n[called: ${calls}]` : ""}`;
+  });
+  let text = lines.join("\n\n");
+  if (text.length > maxChars) text = `…(earliest part omitted)\n${text.slice(-maxChars)}`;
+  return text;
+}
+
+const COMPACT_SYSTEM = "You compress the working transcript of an autonomous agent so it can continue the task with a much smaller context. Write a dense summary in the user's language with these sections: Goal (the user's request and constraints, verbatim where it matters), Done so far (actions and their results), Facts and findings (names, numbers, file paths, URLs, commands, errors), Decisions and assumptions, Remaining work and the next step. Keep every detail the agent will need; drop chatter. Do not invent anything. At most 900 words.";
 
 export function clampSteps(n: number | null | undefined, fallback: number): number {
   const v = Number.isFinite(n as number) && (n as number) > 0 ? Math.floor(n as number) : fallback;
@@ -85,6 +139,8 @@ export type AgentEvent =
   | { type: "tool_result"; id: string; name: string; ok: boolean; output: string }
   | { type: "interaction"; interaction: InteractionRow }
   | { type: "usage"; inputTokens: number; outputTokens: number; cost: number }
+  /** The transcript was summarized to free context (see compactNow). */
+  | { type: "compaction"; beforeTokens: number; afterTokens: number; contextWindow: number; reason: "threshold" | "overflow" }
   | { type: "done"; result: AgentTurnResult }
   | { type: "error"; message: string };
 
@@ -248,6 +304,30 @@ export async function loadHistory(conversationId: string, limit = HISTORY_LIMIT,
   return toChatHistory(rows);
 }
 
+type MsgMeta = { reasoningSignature?: string; keepFrom?: string; beforeTokens?: number; afterTokens?: number };
+/** Extra per-message data kept in the `parts` column. */
+function partsOf(m: MsgRow): MsgMeta {
+  const p = m.parts as unknown;
+  if (Array.isArray(p)) return (p.find((x) => x && typeof x === "object" && (x as { type?: string }).type === "meta") ?? {}) as MsgMeta;
+  return {};
+}
+
+/**
+ * The part of a branch the model should see: everything after the latest
+ * compaction summary (which stands in for what came before it), starting at
+ * the message the summary said to keep from.
+ */
+export function effectiveBranch(branch: MsgRow[]): MsgRow[] {
+  let idx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) if (branch[i]!.role === "summary") { idx = i; break; }
+  if (idx < 0) return branch;
+  const summary = branch[idx]!;
+  const keepFrom = partsOf(summary).keepFrom;
+  const from = keepFrom ? branch.findIndex((m) => m.id === keepFrom) : -1;
+  const tail = (from >= 0 && from < idx ? branch.slice(from) : branch.slice(idx + 1)).filter((m) => m.id !== summary.id);
+  return [summary, ...tail];
+}
+
 export function toChatHistory(rows: MsgRow[]): ChatMessage[] {
 
   const out: ChatMessage[] = [];
@@ -265,12 +345,15 @@ export function toChatHistory(rows: MsgRow[]): ChatMessage[] {
             ...(c.thought_signature ? { thought_signature: c.thought_signature } : {}),
           })),
           ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+          ...(partsOf(m).reasoningSignature ? { reasoningSignature: partsOf(m).reasoningSignature } : {}),
         } : {}),
       });
     } else if (m.role === "tool") {
       out.push({ role: "tool", content: m.content, tool_call_id: calls[0]?.id, name: calls[0]?.name });
     } else if (m.role === "user" || m.role === "system") {
       out.push({ role: m.role, content: m.content });
+    } else if (m.role === "summary") {
+      out.push({ role: "user", content: `[Summary of the earlier part of this conversation; the details were compacted to save context]\n${m.content}` });
     }
   }
 
@@ -369,7 +452,7 @@ async function extractMemories(
   model: string,
   userText: string,
   answer: string,
-  ctx: { projectId: string | null; conversationId: string },
+  ctx: { projectId: string | null; conversationId: string; scope?: "global" | "project" },
 ): Promise<void> {
   if (!userText.trim()) return;
   let out = "";
@@ -389,7 +472,9 @@ async function extractMemories(
     const existing = await searchMemories(f, ctx, 3).catch(() => []);
     const norm = f.trim().toLowerCase();
     if (existing.some((e) => e.content.trim().toLowerCase() === norm || e.score > 0.92)) continue;
-    await saveMemory({ content: f.trim(), scope: "global" });
+    await saveMemory(ctx.scope === "project" && ctx.projectId
+      ? { content: f.trim(), scope: "project", projectId: ctx.projectId }
+      : { content: f.trim(), scope: "global" });
   }
 }
 
@@ -436,6 +521,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   }
   const toolDefs: ToolSpec[] = [...builtins, ...mcpTools];
   const mcpByName = new Map(mcpTools.map((t) => [t.name, t]));
+  const mcp = mcpSession();
 
   // ---- permissions: conversation → agent → project → settings ----
   const convHasPolicy = Object.keys((conversation.permission as object) ?? {}).length > 0;
@@ -556,26 +642,43 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   emit({ type: "start", conversationId: conversation.id, userMessageId, model, provider: providerId });
 
   const historyLimit = limits.historyMessages;
-  const branch = await loadBranch(conversation.id, lastId);
+  // Everything before the latest compaction summary is replaced by it.
+  const fullBranch = await loadBranch(conversation.id, lastId);
+  const branch = effectiveBranch(fullBranch);
   const history = toChatHistory(branch.slice(-historyLimit));
   if (!history.length) throw new Error("Nothing to respond to: send a message first.");
-  const lastUserText = [...branch].reverse().find((m) => m.role === "user")?.content ?? "";
+  const lastUserText = [...fullBranch].reverse().find((m) => m.role === "user")?.content ?? "";
   let summary = "";
   if (branch.length > historyLimit) {
     summary = settings?.memory?.autoSummarize
       ? await rollingSummary(conversation, branch.slice(0, -historyLimit), adapter, model, opts.signal)
       : conversation.summary ?? "";
   }
-  const basePrompt = agent?.systemPrompt || project?.instructions || "You are OrbitMind, a helpful autonomous AI agent.";
-  const sysPrompt = basePrompt
+  // Behaviour: the agent's own prompt (or the default identity), then the
+  // standing rules from Settings, then the project's instructions. Each
+  // level adds to the one above instead of replacing it.
+  const identity = agent?.systemPrompt?.trim() || "You are OrbitMind, a helpful autonomous AI agent.";
+  const sections = [identity];
+  if (limits.rules.trim()) sections.push(`Rules that always apply:\n${limits.rules.trim()}`);
+  if (project?.instructions?.trim() && project.instructions.trim() !== identity) sections.push(`Project instructions:\n${project.instructions.trim()}`);
+  const sysPrompt = sections.join("\n\n")
     + (unattended ? "\n\nYou are running unattended (no human is watching). Do not wait for confirmation: make reasonable decisions, note your assumptions, and carry the task through to the end." : "")
     + (summary ? `\n\nSummary of earlier conversation:\n${summary}` : "")
     + (await memoryPreamble(settings, lastUserText, { projectId: conversation.projectId, conversationId: conversation.id }))
     + (await kbPreamble(settings, lastUserText, conversation.projectId));
 
+  const generation = mergeGeneration(
+    limits.generation,
+    (project as { generation?: unknown } | undefined)?.generation,
+    (agent as { generation?: unknown } | undefined)?.generation,
+    (conversation as { generation?: unknown }).generation,
+  );
+
   const defaultSteps = opts.kind === "task" ? limits.taskMaxSteps : limits.maxSteps;
   const maxSteps = clampSteps(opts.maxSteps ?? (agent as { maxSteps?: number | null } | undefined)?.maxSteps, defaultSteps);
-  const budget = Math.max(20_000, limits.contextChars - sysPrompt.length);
+  const contextWindow = contextWindowFor(model, resolved?.provider.contextWindow);
+  // Optional hard character budget (Settings); 0 = token-based only.
+  const budget = limits.contextChars ? Math.max(20_000, limits.contextChars - sysPrompt.length) : 0;
   let steps = 0;
   let toolCallCount = 0;
   const total = { inputTokens: 0, outputTokens: 0, cost: 0 };
@@ -585,6 +688,13 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   let emptyNudged = false;
   const lm: ChatMessage[] = [...history];
   const tools = toolDefs.map((t) => ({ name: t.name, description: t.description, parameters: t.inputSchema }));
+  const fixedTokens = estimateTokens(sysPrompt) + estimateTokens(JSON.stringify(tools));
+  // Ratio of real prompt tokens (as the provider reported them) to our
+  // estimate, so the estimate tracks the model's actual tokenizer.
+  let tokenRatio = 1;
+  let lastPromptTokens = 0;
+  const promptTokens = () => Math.round((fixedTokens + estimateMessagesTokens(lm)) * tokenRatio);
+  let compactions = 0;
 
   /** One model call with retries (rate limits, 5xx, dropped streams) and a
    *  compaction retry when the provider says the context is too long. */
@@ -592,12 +702,24 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     let attempt = 0;
     let compactedForOverflow = false;
     for (;;) {
-      compactMessages(lm, budget);
+      if (budget) compactMessages(lm, budget);
+      // Backstop when summarizing was not possible: the prompt alone must
+      // still fit, so trim old tool output down to ~85% of the window.
+      const est = promptTokens();
+      if (est > contextWindow * 0.97) {
+        compactMessages(lm, Math.floor(contextSize(lm) * ((contextWindow * 0.85 - fixedTokens * tokenRatio) / Math.max(1, est - fixedTokens * tokenRatio))));
+      }
       const chunks: LLMChunk[] = [];
       let finish = "stop";
+      const estimate = fixedTokens + estimateMessagesTokens(lm);
       try {
         await adapter.chat(
-          { model, system: sysPrompt, messages: lm, tools: withTools ? tools : undefined, maxTokens: limits.maxOutputTokens, signal: opts.signal },
+          {
+            model, system: sysPrompt, messages: lm, tools: withTools ? tools : undefined,
+            maxTokens: limits.maxOutputTokens, signal: opts.signal,
+            temperature: generation.temperature, topP: generation.topP,
+            reasoningEffort: generation.reasoningEffort, thinkingBudget: generation.thinkingBudget,
+          },
           (c) => {
             chunks.push(c);
             if (c.type === "text" && c.text) emit({ type: "text", delta: c.text });
@@ -605,12 +727,20 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
             else if (c.type === "done" && c.finishReason) finish = c.finishReason;
           },
         );
+        const reported = chunks.reduce((n, c) => n + (c.type === "usage" ? c.usage?.inputTokens ?? 0 : 0), 0);
+        if (reported > 0 && estimate > 0) {
+          lastPromptTokens = reported;
+          tokenRatio = Math.min(4, Math.max(0.25, reported / estimate));
+        }
         return { chunks, finish };
       } catch (e) {
         if ((e as Error).name === "AbortError" || opts.signal?.aborted) throw new Error("Agent run aborted");
         if (isContextOverflow(e) && !compactedForOverflow) {
           compactedForOverflow = true;
-          compactMessages(lm, Math.floor(contextSize(lm) / 2), 4);
+          // The provider says it's too long: summarize now, and trim hard if
+          // that is not possible.
+          const ok = await compactNow(lm.length - 2, "overflow").catch(() => false);
+          if (!ok) compactMessages(lm, Math.floor(contextSize(lm) / 2), 4);
           emit({ type: "step", step: steps });
           continue;
         }
@@ -652,8 +782,68 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
       ...stepUsage,
       cost,
     }).catch((e) => console.error("[usage] record failed:", (e as Error).message));
-    return { ...stepUsage, cost };
+    // What the chat shows under each turn: tokens, cost and how full the
+    // context was for this call.
+    return { ...stepUsage, cost, contextTokens: stepUsage.inputTokens || promptTokens(), contextWindow };
   };
+
+  /**
+   * Summarize lm[0 .. keepIdx) into one message and keep the rest. The
+   * summary is saved in the conversation (role "summary"), so later turns
+   * start from it too; `keepFromId` is the first saved message it keeps.
+   */
+  async function compactNow(keepIdx: number, reason: "threshold" | "overflow", keepFromId?: string | null): Promise<boolean> {
+    const cut = safeCut(lm, keepIdx);
+    if (cut < 2) return false;
+    const before = promptTokens();
+    const old = lm.slice(0, cut);
+    let text = "";
+    const chunks: LLMChunk[] = [];
+    await adapter.chat({
+      model,
+      system: COMPACT_SYSTEM,
+      messages: [{ role: "user", content: `Transcript to summarize:\n\n${transcriptForSummary(old, Math.max(20_000, Math.floor(contextWindow * 1.5)))}` }],
+      maxTokens: Math.min(4096, limits.maxOutputTokens),
+      signal: opts.signal,
+    }, (c) => { chunks.push(c); if (c.type === "text") text += c.text ?? ""; });
+    text = text.trim();
+    if (!text) return false;
+    const usage = await account(chunks);
+    const request = lastUserText.trim() ? `Current user request (verbatim):\n${lastUserText.slice(0, 4000)}\n\n` : "";
+    const content = `${request}${text}`;
+    lm.splice(0, cut, { role: "user", content: `[Summary of the earlier part of this conversation; the details were compacted to save context]\n${content}` });
+    const after = promptTokens();
+    compactions++;
+    await persist({
+      role: "summary",
+      content,
+      usage,
+      parts: [{ type: "meta", keepFrom: keepFromId ?? null, beforeTokens: before, afterTokens: after, reason }],
+    });
+    emit({ type: "compaction", beforeTokens: before, afterTokens: after, contextWindow, reason });
+    return true;
+  }
+
+  /** Compact when the next call would pass compactAt × the context window. */
+  const maybeCompact = async (keepIdx: number, keepFromId: string | null | undefined) => {
+    const projected = promptTokens() + Math.min(limits.maxOutputTokens, Math.floor(contextWindow * 0.1));
+    if (projected < contextWindow * limits.compactAt || compactions >= 20) return;
+    try {
+      await compactNow(keepIdx, "threshold", keepFromId);
+    } catch (e) {
+      if ((e as Error).name === "AbortError" || opts.signal?.aborted) throw new Error("Agent run aborted");
+      console.warn("[agent] compaction failed, trimming instead:", (e as Error).message);
+      compactMessages(lm, Math.floor(contextWindow * limits.compactAt * 3), 6);
+    }
+  };
+
+  // A long conversation may already be near the limit before this turn's
+  // first call: keep from the newest user message.
+  {
+    const lastUser = lm.map((m) => m.role).lastIndexOf("user");
+    if (lastUser > 0) await maybeCompact(lastUser, userMessageId);
+  }
+  void lastPromptTokens;
 
   try {
     while (steps < maxSteps) {
@@ -684,14 +874,23 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
         id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments || "{}" },
         ...(tc.thought_signature ? { thought_signature: tc.thought_signature } : {}),
       }));
-      lm.push({ role: "assistant", content: text, ...(tcParams.length ? { tool_calls: tcParams } : {}), ...(reasoning ? { reasoning } : {}) });
+      const reasoningSignature = chunks.filter((c) => c.type === "reasoning_signature").map((c) => c.signature ?? "").join("") || undefined;
+      const stepIdx = lm.length;
+      lm.push({
+        role: "assistant", content: text,
+        ...(tcParams.length ? { tool_calls: tcParams } : {}),
+        ...(reasoning ? { reasoning } : {}),
+        ...(reasoningSignature ? { reasoningSignature } : {}),
+      });
       await persist({
         role: "assistant",
         content: text || (toolCalls.length ? "" : "(no text)"),
         reasoning: reasoning || null,
         usage,
         toolCalls: toolCalls.map((tc) => ({ id: tc.id, name: tc.name, arguments: tc.arguments, ...(tc.thought_signature ? { thought_signature: tc.thought_signature } : {}) })),
+        ...(reasoningSignature ? { parts: [{ type: "meta", reasoningSignature }] } : {}),
       });
+      const stepRowId = lastId;
       if (text) finalText = text;
 
       if (toolCalls.length === 0) {
@@ -731,16 +930,15 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
           const gate = await gateTool(tc.name, "write", parsed.value, toolCtx);
           if (!gate.ok) output = gate.output;
           else {
-            const found = await clientForId(t.connectionId);
-            if (!found) output = "MCP server no longer exists.";
+            const found = await mcp.get(t.connectionId).catch(() => null);
+            if (!found) output = "MCP server no longer exists or can't be reached.";
             else {
               try {
                 output = await found.client.callTool(t.remoteName, parsed.value);
                 ok = true;
               } catch (e) {
                 output = `MCP tool error: ${(e as Error).message}`;
-              } finally {
-                await found.client.close().catch(() => {});
+                await mcp.reset(t.connectionId);
               }
             }
           }
@@ -760,6 +958,9 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
       if (broken.length) {
         lm.push({ role: "user", content: `[system] Your tool call ${broken.map((b) => b.name).join(", ")} was cut off by the output token limit and did not run. Retry it with smaller arguments.` });
       }
+      // Before the next call: summarize what came before this step once the
+      // context reaches compactAt (90% by default) of the model's window.
+      await maybeCompact(stepIdx, stepRowId);
     }
 
     if (stoppedReason === "max_steps") {
@@ -776,6 +977,8 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
       content: msg === "Agent run aborted" ? "⏹ Stopped." : `⚠️ The run stopped after ${steps} step(s): ${msg}\n\nReply "continue" to pick up from here.`,
     }).catch(() => {});
     throw e;
+  } finally {
+    await mcp.close();
   }
 
   async function wrapUp(limit: number): Promise<string> {
@@ -797,7 +1000,9 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   await db.update(conversations).set({ updatedAt: new Date(), activeLeafId: lastId }).where(eq(conversations.id, conversation.id));
 
   if (stoppedReason === "completed" && depth === 0 && settings?.memory?.enabled && settings.memory.autoExtract) {
-    extractMemories(adapter, model, lastUserText, finalText, { projectId: conversation.projectId, conversationId: conversation.id })
+    const scopeSetting = settings.memory.extractScope ?? "auto";
+    const scope = scopeSetting === "global" || !conversation.projectId ? "global" : "project";
+    if (!(scopeSetting === "project" && !conversation.projectId)) extractMemories(adapter, model, lastUserText, finalText, { projectId: conversation.projectId, conversationId: conversation.id, scope })
       .catch((e) => console.warn("[memory] auto-extract failed:", (e as Error).message));
   }
 

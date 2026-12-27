@@ -9,6 +9,9 @@ export interface ChatMessage {
   /** Assistant reasoning text. Thinking models that call tools (DeepSeek,
    *  Kimi, Qwen…) require it to be sent back within the same turn. */
   reasoning?: string;
+  /** Anthropic extended thinking: the block's signature, required to send
+   *  the thinking back in a tool-use turn. */
+  reasoningSignature?: string;
 }
 
 export interface ToolCallParam {
@@ -35,14 +38,20 @@ export interface LLMRunOptions {
   messages: ChatMessage[];
   tools?: LLMTool[];
   temperature?: number;
+  topP?: number;
+  reasoningEffort?: "minimal" | "low" | "medium" | "high";
+  /** Extended thinking budget in tokens; 0/undefined = off. */
+  thinkingBudget?: number;
   maxTokens?: number;
   signal?: AbortSignal;
 }
 
 export interface LLMChunk {
-  type: "text" | "reasoning" | "tool_call" | "usage" | "done";
+  type: "text" | "reasoning" | "reasoning_signature" | "tool_call" | "usage" | "done";
   text?: string;
   reasoning?: string;
+  /** For "reasoning_signature": the signature of the thinking just streamed. */
+  signature?: string;
   toolCall?: ToolCallParam;
   usage?: { inputTokens: number; outputTokens: number };
   finishReason?: string;

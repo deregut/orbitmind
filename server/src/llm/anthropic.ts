@@ -1,16 +1,17 @@
-import { type LLMAdapter, type AdapterContext, type ChatMessage, sseData, providerError } from "./adapters";
+import { type LLMAdapter, type AdapterContext, type ChatMessage, type LLMRunOptions, sseData, providerError } from "./adapters";
 
 interface ClaudeEvent {
   type: string;
   index?: number;
   message?: { usage?: { input_tokens?: number; output_tokens?: number } };
-  content_block?: { type?: string; id?: string; name?: string };
-  delta?: { type?: string; text?: string; thinking?: string; partial_json?: string; stop_reason?: string };
+  content_block?: { type?: string; id?: string; name?: string; signature?: string };
+  delta?: { type?: string; text?: string; thinking?: string; partial_json?: string; stop_reason?: string; signature?: string };
   usage?: { output_tokens?: number; input_tokens?: number };
   error?: { message?: string };
 }
 
 type Block =
+  | { type: "thinking"; thinking: string; signature: string }
   | { type: "text"; text: string }
   | { type: "tool_use"; id: string; name: string; input: unknown }
   | { type: "tool_result"; tool_use_id: string; content: string };
@@ -33,6 +34,11 @@ export function toAnthropicMessages(messages: ChatMessage[]): Array<{ role: "use
       continue;
     }
     const blocks: Block[] = [];
+    // With extended thinking, a tool-use turn must start with its signed
+    // thinking block or the API rejects the follow-up request.
+    if (m.role === "assistant" && m.reasoning && m.reasoningSignature && m.tool_calls?.length) {
+      blocks.push({ type: "thinking", thinking: m.reasoning, signature: m.reasoningSignature });
+    }
     if (m.content) blocks.push({ type: "text", text: m.content });
     if (m.role === "assistant") {
       for (const tc of m.tool_calls ?? []) {
@@ -45,6 +51,17 @@ export function toAnthropicMessages(messages: ChatMessage[]): Array<{ role: "use
   }
   if (out[0]?.role === "assistant") out.unshift({ role: "user", content: [{ type: "text", text: "(continue)" }] });
   return out;
+}
+
+/** Claude: thinking needs max_tokens > budget and no temperature/top_p;
+ *  newer models reject temperature and top_p together. */
+export function samplingParams(opts: LLMRunOptions): Record<string, unknown> {
+  const max = opts.maxTokens ?? 4096;
+  const budget = opts.thinkingBudget && opts.thinkingBudget >= 1024 ? Math.floor(opts.thinkingBudget) : 0;
+  if (budget) return { max_tokens: Math.max(max, budget + 1024), thinking: { type: "enabled", budget_tokens: budget } };
+  if (opts.temperature !== undefined) return { max_tokens: max, temperature: opts.temperature };
+  if (opts.topP !== undefined) return { max_tokens: max, top_p: opts.topP };
+  return { max_tokens: max, temperature: 0.7 };
 }
 
 export function anthropicAdapter(cfg: AdapterContext): LLMAdapter {
@@ -66,8 +83,7 @@ export function anthropicAdapter(cfg: AdapterContext): LLMAdapter {
           tools: opts.tools?.length
             ? opts.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))
             : undefined,
-          max_tokens: opts.maxTokens ?? 4096,
-          temperature: opts.temperature ?? 0.7,
+          ...samplingParams(opts),
           stream: true,
         }),
         signal: opts.signal,
@@ -98,6 +114,7 @@ export function anthropicAdapter(cfg: AdapterContext): LLMAdapter {
             const d = ev.delta;
             if (d?.type === "text_delta" && d.text) emit({ type: "text", text: d.text });
             else if (d?.type === "thinking_delta" && d.thinking) emit({ type: "reasoning", reasoning: d.thinking });
+            else if (d?.type === "signature_delta" && d.signature) emit({ type: "reasoning_signature", signature: d.signature });
             else if (d?.type === "input_json_delta" && d.partial_json) {
               emit({ type: "tool_call", toolCall: { index: ev.index ?? 0, function: { name: "", arguments: d.partial_json } } });
             }

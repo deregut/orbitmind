@@ -6,6 +6,7 @@ import { Card, CardHeader } from "../components/ui/card";
 import { Input, Textarea } from "../components/ui/input";
 import { Select } from "../components/ui/select";
 import { PermissionSelect } from "../components/PermissionSelect";
+import { GenerationFields } from "../components/GenerationFields";
 import { AGENT_DEFAULTS, type AgentLimits } from "@orbitmind/shared";
 
 interface ProviderConfig {
@@ -36,7 +37,7 @@ interface Settings {
   defaultModel: string;
   permissionMode?: string;
   kb?: { enabled: boolean; global: boolean; topK: number; chunkSize?: number; chunkOverlap?: number };
-  memory?: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean };
+  memory?: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean; extractScope?: "auto" | "global" | "project" };
   spendCap?: { daily: number; monthly: number; warningPct?: number };
   agent?: AgentLimits;
   locale?: string;
@@ -187,11 +188,11 @@ export function SettingsPage() {
         <div className="grid md:grid-cols-3 gap-3">
           {([
             ["maxSteps", 1, 1000], ["taskMaxSteps", 1, 1000], ["subagentMaxSteps", 1, 200],
-            ["maxOutputTokens", 256, 200000], ["contextChars", 20000, 4000000], ["historyMessages", 10, 2000],
+            ["maxOutputTokens", 256, 200000], ["contextChars", 0, 8000000], ["historyMessages", 10, 2000],
             ["llmRetries", 0, 10],
           ] as const).map(([k, min, max]) => (
             <Field key={k} label={t(`settings.${k}`)}>
-              <Input type="number" min={min} max={max} placeholder={String(AGENT_DEFAULTS[k])}
+              <Input type="number" min={min} max={max} placeholder={k === "contextChars" ? t("settings.contextCharsAuto") : String(AGENT_DEFAULTS[k])}
                 value={s.agent?.[k] ?? ""}
                 onChange={(e) => {
                   const n = e.target.value === "" ? undefined : Math.max(min, Math.min(max, Math.floor(Number(e.target.value))));
@@ -199,6 +200,14 @@ export function SettingsPage() {
                 }} />
             </Field>
           ))}
+          <Field label={t("settings.compactAt")}>
+            <Input type="number" min={50} max={98} placeholder={String(Math.round(AGENT_DEFAULTS.compactAt * 100))}
+              value={s.agent?.compactAt !== undefined ? Math.round(s.agent.compactAt * 100) : ""}
+              onChange={(e) => {
+                const n = e.target.value === "" ? undefined : Math.max(50, Math.min(98, Number(e.target.value))) / 100;
+                up({ agent: { ...(s.agent ?? {}), compactAt: Number.isFinite(n) ? n : undefined } });
+              }} />
+          </Field>
           <label className="flex items-center gap-2 text-sm md:col-span-3">
             <input type="checkbox" checked={s.agent?.continueOnDisconnect ?? AGENT_DEFAULTS.continueOnDisconnect}
               onChange={(e) => up({ agent: { ...(s.agent ?? {}), continueOnDisconnect: e.target.checked } })} />
@@ -206,6 +215,16 @@ export function SettingsPage() {
           </label>
         </div>
         <p className="mt-2 text-xs text-slate-500">{t("settings.agentLimitsHint")}</p>
+        <div className="mt-4 space-y-2">
+          <div className="text-sm text-slate-300">{t("settings.rules")}</div>
+          <Textarea rows={4} placeholder={t("settings.rulesPh")} value={s.agent?.rules ?? ""}
+            onChange={(e) => up({ agent: { ...(s.agent ?? {}), rules: e.target.value } })} />
+        </div>
+        <div className="mt-4 space-y-2">
+          <div className="text-sm text-slate-300">{t("gen.title")}</div>
+          <GenerationFields value={s.agent?.generation} inheritHint={t("gen.providerDefault")}
+            onChange={(generation) => up({ agent: { ...(s.agent ?? {}), generation } })} />
+        </div>
       </Card>
 
       <Card>
@@ -226,6 +245,10 @@ export function SettingsPage() {
 
               </div>
               <ModelPicker provider={p} enabled={modelsOf(p)} onChange={(models) => setModel(i, { models, defaultModel: undefined })} />
+              <Field label={t("settings.contextWindow")}>
+                <Input type="number" min={1024} placeholder={t("settings.contextWindowPh")} value={(p.contextWindow as number | undefined) ?? ""}
+                  onChange={(e) => setModel(i, { contextWindow: e.target.value === "" ? undefined : Math.max(1024, Math.floor(Number(e.target.value)) || 1024) })} />
+              </Field>
               <div className="flex items-center gap-3">
                 <label className="flex items-center gap-1 text-xs text-slate-400">
                   <input type="checkbox" checked={p.enabled} onChange={(e) => setModel(i, { enabled: e.target.checked })} /> {t("settings.enabled")}
@@ -286,6 +309,11 @@ export function SettingsPage() {
           <Field label="Top K"><Input type="number" min={1} max={50} value={s.memory!.topK} onChange={(e) => up({ memory: { ...s.memory!, topK: Number(e.target.value) || 6 } })} /></Field>
           <Check label={t("settings.autoExtract")} checked={s.memory!.autoExtract} onChange={(v) => up({ memory: { ...s.memory!, autoExtract: v } })} />
           <Check label={t("settings.autoSummarize")} checked={s.memory!.autoSummarize} onChange={(v) => up({ memory: { ...s.memory!, autoSummarize: v } })} />
+          <Field label={t("settings.extractScope")}>
+            <Select className="w-full" value={s.memory!.extractScope ?? "auto"} onChange={(e) => up({ memory: { ...s.memory!, extractScope: e.target.value as "auto" | "global" | "project" } })}>
+              {(["auto", "global", "project"] as const).map((x) => <option key={x} value={x}>{t(`settings.extractScope.${x}`)}</option>)}
+            </Select>
+          </Field>
         </div>
       </Card>
 

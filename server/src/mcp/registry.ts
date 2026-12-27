@@ -49,6 +49,16 @@ function sanitize(s: string): string {
   return s.replace(/[^A-Za-z0-9_-]/g, "_");
 }
 
+/** Remote tool lists, per connection config, for TOOL_CACHE_MS: listing
+ *  every server's tools used to cost a connect + handshake on every turn. */
+const TOOL_CACHE_MS = 60_000;
+const toolCache = new Map<string, { at: number; tools: Awaited<ReturnType<MCPClient["listTools"]>> }>();
+const cacheKey = (row: Row) => JSON.stringify([row.id, row.url, row.transport, row.headers, row.oauth]);
+
+export function clearMCPToolCache(): void {
+  toolCache.clear();
+}
+
 /** List tools from every enabled connection with collision-free names. */
 export async function loadExposedMCPTools(reserved: Set<string> = new Set()): Promise<ExposedMCPTool[]> {
   const rows = await getDb().select().from(mcpConnections).where(eq(mcpConnections.enabled, true));
@@ -57,8 +67,14 @@ export async function loadExposedMCPTools(reserved: Set<string> = new Set()): Pr
   await Promise.all(rows.map(async (row) => {
     let client: MCPClient | null = null;
     try {
-      client = await clientForRow(row);
-      const tools = await client.listTools();
+      const key = cacheKey(row);
+      const hit = toolCache.get(key);
+      let tools = hit && Date.now() - hit.at < TOOL_CACHE_MS ? hit.tools : null;
+      if (!tools) {
+        client = await clientForRow(row);
+        tools = await client.listTools();
+        toolCache.set(key, { at: Date.now(), tools });
+      }
       for (const t of tools) {
         let name = `mcp_${sanitize(row.name)}_${sanitize(t.name)}`.slice(0, 60);
         for (let n = 2; used.has(name); n++) name = `${name.slice(0, 57)}_${n}`;
@@ -78,4 +94,35 @@ export async function loadExposedMCPTools(reserved: Set<string> = new Set()): Pr
     }
   }));
   return out;
+}
+
+/**
+ * MCP clients for one agent turn: each server is connected once, on first
+ * use, and reused for every later call in the turn (instead of a connect +
+ * initialize per call). close() ends them all.
+ */
+export function mcpSession() {
+  const open = new Map<string, Promise<{ client: MCPClient; row: Row } | null>>();
+  return {
+    async get(connectionId: string) {
+      let p = open.get(connectionId);
+      if (!p) {
+        p = clientForId(connectionId).catch((e) => { open.delete(connectionId); throw e; });
+        open.set(connectionId, p);
+      }
+      return p;
+    },
+    /** Drop a client after an error, so the next call reconnects. */
+    async reset(connectionId: string) {
+      const p = open.get(connectionId);
+      open.delete(connectionId);
+      const c = await p?.catch(() => null);
+      await c?.client.close().catch(() => {});
+    },
+    async close() {
+      const all = [...open.values()];
+      open.clear();
+      await Promise.all(all.map(async (p) => { const c = await p.catch(() => null); await c?.client.close().catch(() => {}); }));
+    },
+  };
 }

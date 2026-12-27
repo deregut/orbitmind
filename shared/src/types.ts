@@ -35,6 +35,45 @@ export interface ModelProviderConfig {
   enabled: boolean;
   /** Optional pricing in USD per 1M tokens, used for usage cost + spend caps. */
   pricing?: { input: number; output: number };
+  /** Context window in tokens for this provider's models (empty = a built-in
+   *  guess from the model name, see contextWindowFor). */
+  contextWindow?: number;
+}
+
+/** Sampling / reasoning parameters. Any level (Settings, project, agent,
+ *  conversation) may set some of them; the most specific one wins per field.
+ *  A parameter a provider or model does not take is simply not sent. */
+export interface GenerationParams {
+  temperature?: number;
+  topP?: number;
+  /** o-series / GPT-5 / OpenAI-compatible reasoning models; Gemini thinking level. */
+  reasoningEffort?: "minimal" | "low" | "medium" | "high";
+  /** Extended thinking budget in tokens (Anthropic, Gemini 2.5). 0 = off. */
+  thinkingBudget?: number;
+}
+
+/** Best-effort context window for a model id, in tokens. */
+export function contextWindowFor(model: string, configured?: number): number {
+  if (configured && configured > 0) return configured;
+  const m = model.toLowerCase().replace(/^.*\//, "");
+  const table: Array<[RegExp, number]> = [
+    [/gemini-(1\.5|2|3)/, 1_048_576],
+    [/gpt-4\.1/, 1_047_576],
+    [/gpt-5/, 400_000],
+    [/claude.*(sonnet-4|opus-4|4-5|4-6|4\.5)/, 200_000],
+    [/claude/, 200_000],
+    [/^o\d/, 200_000],
+    [/gpt-4o|gpt-4-turbo/, 128_000],
+    [/kimi-k2|moonshot.*256k/, 256_000],
+    [/qwen.*(long|turbo|plus|max|qwen3)/, 128_000],
+    [/deepseek/, 128_000],
+    [/glm-4\.[56]|glm-4-plus/, 128_000],
+    [/llama-?3\.[1-3]|llama-?4/, 128_000],
+    [/mistral-large|mixtral|codestral/, 128_000],
+    [/gpt-3\.5/, 16_385],
+  ];
+  for (const [re, n] of table) if (re.test(m)) return n;
+  return 128_000;
 }
 
 // ---------- Auth ----------
@@ -407,6 +446,13 @@ export interface AgentLimits {
   llmRetries?: number;
   /** Keep a chat run going when the browser tab disconnects. */
   continueOnDisconnect?: boolean;
+  /** Compact (summarize) the transcript once it reaches this share of the
+   *  model's context window. 0.5–0.98. */
+  compactAt?: number;
+  /** Default sampling / reasoning parameters. */
+  generation?: GenerationParams;
+  /** Standing rules added to every agent's system prompt. */
+  rules?: string;
 }
 
 export const AGENT_DEFAULTS: Required<AgentLimits> = {
@@ -414,10 +460,14 @@ export const AGENT_DEFAULTS: Required<AgentLimits> = {
   taskMaxSteps: 100,
   subagentMaxSteps: 20,
   maxOutputTokens: 8192,
-  contextChars: 300_000,
+  /** 0 = derived from the model's context window. */
+  contextChars: 0,
   historyMessages: 200,
   llmRetries: 3,
   continueOnDisconnect: true,
+  compactAt: 0.9,
+  generation: {},
+  rules: "",
 };
 
 /** Upper bound for any step budget. */
@@ -432,7 +482,12 @@ export interface Settings {
   permissionMode?: PermissionMode; // legacy
   permission?: PermissionPolicy;
   kb: KBConfig;
-  memory: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean };
+  memory: {
+    enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean;
+    /** Where auto-extracted facts go: "auto" = the project when the chat is
+     *  in one, else global. */
+    extractScope?: "auto" | "global" | "project";
+  };
   spendCap: SpendCap;
   /** Agent loop limits; every field optional, see AGENT_DEFAULTS. */
   agent?: AgentLimits;

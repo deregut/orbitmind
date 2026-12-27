@@ -32,13 +32,13 @@ import { embed } from "./providers/embedding";
 import { keyFor, providerFetch } from "./providers/http";
 import { rerankDocuments, rerankConfigFrom } from "./llm/rerank";
 import { getObject, hasObjectStorage } from "./storage";
-import { resolveInWorkspace, withFileScope, projectRoot } from "./tools/files";
+import { resolveInWorkspace, withFileScope, projectRoot, projectFolderFor } from "./tools/files";
 import { getToolDefinitions } from "./tools";
 import { saveMemory, SCOPES } from "./memory";
 import { createMCPServer } from "./mcp/server";
-import { clientForId } from "./mcp/registry";
+import { clientForId, clearMCPToolCache } from "./mcp/registry";
 import { policyFor } from "./agent";
-import { startRun, getRun, stopRun, snapshot, activeRuns, type LiveRun } from "./runs";
+import { startRun, getRun, stopRun, snapshot, activeRuns, remoteRunning, followRemote, type LiveRun } from "./runs";
 import { MAX_STEPS_CAP } from "@orbitmind/shared";
 import { loadSettings, providerApiType } from "./llm/config";
 
@@ -89,7 +89,16 @@ const ProviderSchema = z.object({
   hasKey: z.boolean().optional(),
   enabled: z.boolean(),
   pricing: z.object({ input: z.number().min(0), output: z.number().min(0) }).optional(),
+  contextWindow: z.number().int().min(1024).max(20_000_000).optional(),
 });
+
+/** GenerationParams: every field optional; null clears a field. */
+const generationSchema = z.object({
+  temperature: z.number().min(0).max(2).optional(),
+  topP: z.number().min(0).max(1).optional(),
+  reasoningEffort: z.enum(["minimal", "low", "medium", "high"]).optional(),
+  thinkingBudget: z.number().int().min(0).max(200_000).optional(),
+}).strict();
 /**
  * Providers are edited as name / base URL / key / models. A key typed in the
  * form arrives once as `apiKey`; it is encrypted into the vault (bound to the
@@ -178,6 +187,7 @@ const SettingsPatch = z.object({
   memory: z.object({
     enabled: z.boolean(), topK: z.number().int().min(1).max(50),
     autoExtract: z.boolean(), autoSummarize: z.boolean(),
+    extractScope: z.enum(["auto", "global", "project"]).optional(),
   }).optional(),
   spendCap: z.object({ daily: z.number().min(0), monthly: z.number().min(0), warningPct: z.number().min(1).max(100).optional() }).optional(),
   agent: z.object({
@@ -185,10 +195,13 @@ const SettingsPatch = z.object({
     taskMaxSteps: z.number().int().min(1).max(1000).optional(),
     subagentMaxSteps: z.number().int().min(1).max(200).optional(),
     maxOutputTokens: z.number().int().min(256).max(200_000).optional(),
-    contextChars: z.number().int().min(20_000).max(4_000_000).optional(),
+    contextChars: z.number().int().min(0).max(8_000_000).optional(),
     historyMessages: z.number().int().min(10).max(2000).optional(),
     llmRetries: z.number().int().min(0).max(10).optional(),
     continueOnDisconnect: z.boolean().optional(),
+    compactAt: z.number().min(0.5).max(0.98).optional(),
+    generation: generationSchema.optional(),
+    rules: z.string().max(20_000).optional(),
   }).optional(),
   locale: z.string().max(16).optional(),
   search: SearchSettings.optional(),
@@ -205,8 +218,7 @@ const ProjectCreate = z.object({
   defaultPermissionMode: modeOrInherit.default("inherit"),
   permission: policySchema.optional(),
   kbConfig: z.record(z.unknown()).optional(),
-  /** Project file space: a sub-directory of the workspace (empty = shared). */
-  filesRoot: z.string().max(200).regex(/^[\w\-/]*$/, "letters, digits, -, _ and /").refine((v) => { try { projectRoot(v); return true; } catch { return false; } }, "invalid directory").optional(),
+  generation: generationSchema.optional(),
 });
 const ProjectUpdate = ProjectCreate.partial();
 
@@ -231,11 +243,13 @@ const AgentCreate = z.object({
   permissionMode: modeOrInherit.default("inherit"),
   /** Step budget for one run of this agent; null = Settings default. */
   maxSteps: z.number().int().min(1).max(1000).nullable().optional(),
+  generation: generationSchema.optional(),
 });
 
 function json(c: Context, v: unknown) { return c.json(v as object); }
 
 async function refreshMcpTools(id: string): Promise<{ tools: string[] }> {
+  clearMCPToolCache();
   const found = await clientForId(id);
   if (!found) throw new HttpError(404, "Not found");
   try {
@@ -344,9 +358,19 @@ export function createApp() {
 
   // ---------- projects ----------
   app.get("/api/projects", async (c) => json(c, await getDb().select().from(schema.projects)));
+  app.get("/api/projects/:id", async (c) => {
+    const [row] = await getDb().select().from(schema.projects).where(eq(schema.projects.id, idParam(c)));
+    if (!row) throw new HttpError(404, "Not found");
+    return json(c, row);
+  });
   app.post("/api/projects", async (c) => {
     const b = await body(c, ProjectCreate);
-    const [row] = await getDb().insert(schema.projects).values({ ...b, permission: b.permission ?? {} }).returning();
+    // Every project gets its own folder in the workspace; the agent's file
+    // tools are scoped to it.
+    const id = crypto.randomUUID();
+    const filesRoot = projectFolderFor(b.name, id);
+    await mkdir(projectRoot(filesRoot), { recursive: true }).catch(() => {});
+    const [row] = await getDb().insert(schema.projects).values({ ...b, id, filesRoot, permission: b.permission ?? {} }).returning();
     return json(c, row);
   });
   app.put("/api/projects/:id", async (c) => {
@@ -367,8 +391,8 @@ export function createApp() {
   // ---------- conversations / messages ----------
   app.get("/api/conversations", async (c) => {
     const rows = await getDb().select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt));
-    // Group-chat backing conversations are internal.
-    return json(c, rows.filter((r) => !r.title.startsWith("group:")));
+    // Group-chat backing and subagent conversations are internal.
+    return json(c, rows.filter((r) => !r.title.startsWith("group:") && !r.title.startsWith("Subagent: ")));
   });
   app.get("/api/conversations/:id", async (c) => {
     const [row] = await getDb().select().from(schema.conversations).where(eq(schema.conversations.id, idParam(c)));
@@ -383,6 +407,7 @@ export function createApp() {
       projectId: uuid.nullable().optional(),
       permissionMode: modeOrInherit.optional(),
       permission: policySchema.or(z.object({}).strict()).optional(),
+      generation: generationSchema.optional(),
     }));
     const set = b.permissionMode && !b.permission ? { ...b, permission: {} } : b;
     const [row] = await getDb().update(schema.conversations).set({ ...set, updatedAt: new Date() }).where(eq(schema.conversations.id, id)).returning();
@@ -454,7 +479,17 @@ export function createApp() {
 
   // ---------- files (object storage uploads + local workspace versions) ----------
   const fileKey = z.string().min(1).max(512).refine((k) => { try { assertObjectKey(k); return k.startsWith("files/"); } catch { return false; } }, "key must be a valid path under files/");
-  app.get("/api/files", async (c) => json(c, await getDb().select().from(schema.files).where(eq(schema.files.deleted, false))));
+  /** ?projectId=<id> lists one project's files; without it, every file. */
+  const projectFilter = (c: Context) => {
+    const pid = c.req.query("projectId");
+    if (!pid) return undefined;
+    if (!uuid.safeParse(pid).success) throw new HttpError(400, "Invalid projectId");
+    return eq(schema.files.projectId, pid);
+  };
+  app.get("/api/files", async (c) => {
+    const f = projectFilter(c);
+    return json(c, await getDb().select().from(schema.files).where(f ? and(eq(schema.files.deleted, false), f) : eq(schema.files.deleted, false)));
+  });
   app.post("/api/files/meta", async (c) => {
     const b = await body(c, z.object({
       name: z.string().min(1).max(500),
@@ -569,7 +604,8 @@ export function createApp() {
   /** Download several files (default: all) as one zip. */
   app.get("/api/files/zip", async (c) => {
     const ids = (c.req.query("ids") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-    let rows = await getDb().select().from(schema.files).where(eq(schema.files.deleted, false));
+    const pf = projectFilter(c);
+    let rows = await getDb().select().from(schema.files).where(pf ? and(eq(schema.files.deleted, false), pf) : eq(schema.files.deleted, false));
     if (ids.length) rows = rows.filter((r) => ids.includes(r.id));
     if (!rows.length) throw new HttpError(404, "No files");
     const entries: Record<string, Uint8Array> = {};
@@ -1119,10 +1155,10 @@ export function createApp() {
     const b = await body(c, ChatStream);
     const [conv] = await getDb().select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.id, b.conversationId));
     if (!conv) throw new HttpError(404, "Conversation not found");
-    if (getRun(b.conversationId)) throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
+    if (getRun(b.conversationId) || await remoteRunning(b.conversationId)) throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
     const { runAgentTurn, agentLimits } = await import("./agent");
     const keepGoing = agentLimits(await loadSettings()).continueOnDisconnect;
-    const run = startRun(b.conversationId, async (signal, emit) => {
+    const run = await startRun(b.conversationId, async (signal, emit) => {
       await runAgentTurn({
         conversationId: b.conversationId,
         userInput: b.regenerate ? undefined : b.prompt,
@@ -1142,17 +1178,31 @@ export function createApp() {
   });
 
   /** Runs in progress (the chat list shows them; a reopened chat re-attaches). */
-  app.get("/api/chat/active", (c) => c.json(activeRuns()));
+  app.get("/api/chat/active", async (c) => c.json(await activeRuns()));
 
   /** Re-attach to a run in progress: replays the step being worked on, then
    *  follows live. Ends at once with {type:"idle"} when nothing is running. */
   app.get("/api/chat/stream/:id", async (c) => {
-    const run = getRun(idParam(c));
-    if (!run) return streamSSE(c, async (stream) => { await stream.writeSSE({ data: JSON.stringify({ type: "idle" }) }); });
+    const id = idParam(c);
+    const run = getRun(id);
+    if (!run) {
+      // Owned by another instance: follow it through the database.
+      if (await remoteRunning(id)) {
+        return streamSSE(c, async (stream) => {
+          const ac = new AbortController();
+          stream.onAbort(() => ac.abort());
+          const send = (e: unknown) => stream.writeSSE({ data: JSON.stringify(e) }).catch(() => {});
+          await send({ type: "attached", remote: true });
+          await followRemote(id, send, ac.signal);
+          await send({ type: "remote_end" });
+        });
+      }
+      return streamSSE(c, async (stream) => { await stream.writeSSE({ data: JSON.stringify({ type: "idle" }) }); });
+    }
     return followRun(c, run, [{ type: "attached", startedAt: run.startedAt }], false);
   });
 
-  app.post("/api/chat/stop/:id", async (c) => c.json({ ok: stopRun(idParam(c)) }));
+  app.post("/api/chat/stop/:id", async (c) => c.json({ ok: await stopRun(idParam(c)) }));
 
   // ---------- chat run (non-streaming agent loop entry) ----------
   app.post("/api/chat/run", async (c) => {
