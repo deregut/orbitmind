@@ -277,6 +277,8 @@ const en: LocaleBundle = {
   "admin.backupDone": "Backup created.",
   "admin.restoreDone": "Restore complete.",
   "admin.restoreConfirm": "Restore will overwrite current data. Continue?",
+  "admin.backupMissing": "Backup created, but {n} file bodies could not be copied (missing). Restoring it will not bring those files back.",
+  "admin.restoreMissing": "Restore complete, but {n} file bodies were missing from the backup and were not restored. Reload the page to see the restored data.",
   "admin.auditLog": "Audit log",
 
   // Backend errors

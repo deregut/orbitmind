@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getDb, runRaw } from "./db/client";
-import { conversations, messages, projects, agents } from "./db/schema";
+import { conversations, messages, projects, agents, todos } from "./db/schema";
 import { and, desc, eq } from "drizzle-orm";
 import { createAdapter, type LLMChunk, type ChatMessage, type ToolCallParam } from "./llm";
 import { loadSettings, resolveModel, providerApiType } from "./llm/config";
@@ -96,6 +96,27 @@ export function transcriptForSummary(msgs: ChatMessage[], maxChars: number): str
   return text;
 }
 
+/**
+ * The conversation's persisted todo list, formatted for the system
+ * prompt. The todo tool writes the list, but without this read-back the
+ * model cannot see it on the next turn (write-only state). Capped so a
+ * runaway list cannot eat the context: at most 50 items, each clipped.
+ */
+export function formatTodoPreamble(items: unknown): string {
+  if (!Array.isArray(items)) return "";
+  const lines: string[] = [];
+  for (const raw of items.slice(0, 50)) {
+    const i = raw as { content?: unknown; status?: unknown } | null;
+    const content = typeof i?.content === "string" ? i.content.trim().slice(0, 200) : "";
+    if (!content) continue;
+    const mark = i?.status === "done" ? "x" : i?.status === "in_progress" ? "~" : " ";
+    lines.push(`- [${mark}] ${content}`);
+  }
+  if (!lines.length) return "";
+  const more = items.length > 50 ? `\n- …and ${items.length - 50} more` : "";
+  return `\n\nYour current todo list for this conversation (update it with the todo tool as you work):\n${lines.join("\n")}${more}`;
+}
+
 const COMPACT_SYSTEM = "You compress the working transcript of an autonomous agent so it can continue the task with a much smaller context. Write a dense summary in the user's language with these sections: Goal (the user's request and constraints, verbatim where it matters), Done so far (actions and their results), Facts and findings (names, numbers, file paths, URLs, commands, errors), Decisions and assumptions, Remaining work and the next step. Keep every detail the agent will need; drop chatter. Do not invent anything. At most 900 words.";
 
 export function clampSteps(n: number | null | undefined, fallback: number): number {
@@ -120,6 +141,13 @@ export interface AgentTurnOptions {
   /** Which default step budget applies when maxSteps is not given. Also
    *  gates memory auto-extraction: only "chat" runs extract. */
   kind?: "chat" | "task";
+  /**
+   * Set false to keep this run out of memory auto-extraction even when
+   * kind is "chat" (group chat feeds a synthesized transcript as the
+   * user input; extracting "facts about the user" from it pollutes
+   * memory with other agents' words).
+   */
+  extractMemories?: boolean;
   /**
    * Inherited tool whitelist (subagents): when set, only these tools are
    * available, intersected with the agent's own whitelist. "mcp" in the
@@ -522,7 +550,7 @@ export interface AuxUsageContext {
   providerId: string;
   provider?: ModelProviderConfig | null;
   model: string;
-  conversationId: string;
+  conversationId: string | null;
   projectId: string | null;
 }
 
@@ -533,7 +561,7 @@ export interface AuxUsageContext {
  * the call is still visible. Never throws.
  */
 export async function recordAuxUsage(
-  kind: "summary" | "memory_extract" | "compaction",
+  kind: "summary" | "memory_extract" | "compaction" | "moderator",
   ctx: AuxUsageContext,
   chunks: LLMChunk[],
   inputText: string,
@@ -866,12 +894,20 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   const sections = [identity];
   if (limits.rules.trim()) sections.push(`Rules that always apply:\n${limits.rules.trim()}`);
   if (project?.instructions?.trim() && project.instructions.trim() !== identity) sections.push(`Project instructions:\n${project.instructions.trim()}`);
+  // Read back the persisted todo list (only when the model can update it).
+  const todoText = toolDefs.some((t) => t.name === "todo")
+    ? await db.select({ items: todos.items }).from(todos)
+        .where(eq(todos.conversationId, conversation.id))
+        .then((rows) => formatTodoPreamble(rows[0]?.items))
+        .catch(() => "")
+    : "";
   const sysPrompt = sections.join("\n\n")
     + (unattended ? "\n\nYou are running unattended (no human is watching). Do not wait for confirmation: make reasonable decisions, note your assumptions, and carry the task through to the end." : "")
     + (summary ? `\n\nSummary of earlier conversation:\n${summary}` : "")
     + skillsText
     + memoryText
-    + kbText;
+    + kbText
+    + todoText;
 
   const generation = mergeGeneration(
     limits.generation,
@@ -1212,8 +1248,10 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   await db.update(conversations).set({ updatedAt: new Date(), activeLeafId: lastId }).where(eq(conversations.id, conversation.id));
 
   // Only real chats feed auto-extraction: task/scheduler/A2A/subagent runs
-  // (kind "task" or unset) must not write memories from their prompts.
-  if (stoppedReason === "completed" && depth === 0 && opts.kind === "chat" && settings?.memory?.enabled && settings.memory.autoExtract) {
+  // (kind "task" or unset) must not write memories from their prompts, and
+  // neither may a chat-kind run whose "user input" is synthesized (group
+  // chat transcripts) — those pass extractMemories: false.
+  if (stoppedReason === "completed" && depth === 0 && opts.kind === "chat" && opts.extractMemories !== false && settings?.memory?.enabled && settings.memory.autoExtract) {
     const scopeSetting = settings.memory.extractScope ?? "auto";
     const scope = scopeSetting === "global" || !conversation.projectId ? "global" : "project";
     if (!(scopeSetting === "project" && !conversation.projectId)) extractMemories(adapter, model, lastUserText, finalText, { projectId: conversation.projectId, conversationId: conversation.id, scope }, auxUsage)

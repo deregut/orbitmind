@@ -27,9 +27,19 @@ const MAX_CONCURRENT_TASKS = Number(process.env.MAX_CONCURRENT_TASKS ?? 2);
  *  heartbeats existed) is older than this is treated as lost (crash,
  *  restart, serverless timeout). With a 30 s heartbeat, 5 minutes of
  *  silence is conclusive, so recovery no longer waits hours. */
-const STALE_TASK_MINUTES = Number(process.env.STALE_TASK_MINUTES) > 0 ? Number(process.env.STALE_TASK_MINUTES) : 5;
-const STALE_TASK_MS = STALE_TASK_MINUTES * 60_000;
 const HEARTBEAT_MS = 30_000;
+/**
+ * Effective stale-task threshold in minutes: the configured value, but
+ * never below two heartbeat intervals (1 minute). A smaller value would
+ * declare a live, heartbeating task lost between beats.
+ */
+export function clampStaleTaskMinutes(raw: unknown): number {
+  const n = Number(raw);
+  const minutes = Number.isFinite(n) && n > 0 ? n : 5;
+  return Math.max(minutes, (2 * HEARTBEAT_MS) / 60_000);
+}
+const STALE_TASK_MINUTES = clampStaleTaskMinutes(process.env.STALE_TASK_MINUTES);
+const STALE_TASK_MS = STALE_TASK_MINUTES * 60_000;
 const PRIORITY: Record<string, number> = { high: 0, normal: 1, low: 2 };
 
 const running = new Set<Promise<void>>();

@@ -89,14 +89,14 @@ const ProviderSchema = z.object({
   apiKey: z.string().optional(),
   hasKey: z.boolean().optional(),
   enabled: z.boolean(),
-  pricing: z.object({ input: z.number().min(0), output: z.number().min(0) }).optional(),
+  pricing: z.object({ input: z.number().finite().min(0), output: z.number().finite().min(0) }).optional(),
   contextWindow: z.number().int().min(1024).max(20_000_000).optional(),
 });
 
 /** GenerationParams: every field optional; null clears a field. */
 const generationSchema = z.object({
-  temperature: z.number().min(0).max(2).optional(),
-  topP: z.number().min(0).max(1).optional(),
+  temperature: z.number().finite().min(0).max(2).optional(),
+  topP: z.number().finite().min(0).max(1).optional(),
   reasoningEffort: z.enum(["minimal", "low", "medium", "high"]).optional(),
   thinkingBudget: z.number().int().min(0).max(200_000).optional(),
 }).strict();
@@ -124,12 +124,30 @@ async function storeProviderKeys(models: Array<z.infer<typeof ProviderSchema>>) 
   return out;
 }
 
-/** Default API hosts for service providers, used to bind a pasted key when no Base URL is set. */
-const SERVICE_HOSTS: Record<string, string> = {
-  openai: "api.openai.com", gemini: "generativelanguage.googleapis.com", cohere: "api.cohere.com",
-  voyage: "api.voyageai.com", jina: "api.jina.ai", tavily: "api.tavily.com", serper: "google.serper.dev",
-  google: "www.googleapis.com", exa: "api.exa.ai",
+/**
+ * Default API hosts for service providers, used to bind a pasted key when
+ * no Base URL is set. Keyed by service kind first: the same provider can
+ * live on different hosts per kind (Jina search is s.jina.ai, while its
+ * embedding/rerank APIs are api.jina.ai — binding a search key to
+ * api.jina.ai made it unresolvable for search).
+ */
+const SERVICE_HOSTS: Record<string, Record<string, string>> = {
+  search: {
+    tavily: "api.tavily.com", serper: "google.serper.dev",
+    google: "www.googleapis.com", exa: "api.exa.ai", jina: "s.jina.ai",
+  },
+  embedding: {
+    openai: "api.openai.com", gemini: "generativelanguage.googleapis.com",
+    cohere: "api.cohere.com", voyage: "api.voyageai.com", jina: "api.jina.ai",
+  },
+  rerank: { jina: "api.jina.ai", cohere: "api.cohere.com", voyage: "api.voyageai.com" },
+  image: { openai: "api.openai.com" },
 };
+
+/** Default host a pasted key for `kind`/`provider` binds to ("" = none known). */
+export function serviceHostFor(kind: string, provider: string): string {
+  return SERVICE_HOSTS[kind]?.[provider] ?? "";
+}
 
 /** Store a pasted token in the vault, bound to the URL's host; returns its reference name. */
 async function storeTokenFor(prefix: string, name: string, url: string, token: string): Promise<string> {
@@ -230,7 +248,7 @@ const ImageSettings = z.object({
   size: z.string().max(20).optional(), custom: CustomHttp.optional(),
 });
 
-const SettingsPatch = z.object({
+export const SettingsPatch = z.object({
   models: z.array(ProviderSchema).max(50).optional(),
   defaultModel: z.string().max(260).optional(),
   permissionMode: mode.optional(),
@@ -249,8 +267,8 @@ const SettingsPatch = z.object({
     autoExtract: z.boolean(), autoSummarize: z.boolean(),
     extractScope: z.enum(["auto", "global", "project"]).optional(),
   }).optional(),
-  files: z.object({ trashDays: z.number().int().min(0).max(365) }).optional(),
-  spendCap: z.object({ daily: z.number().min(0), monthly: z.number().min(0), warningPct: z.number().min(1).max(100).optional() }).optional(),
+  files: z.object({ trashDays: z.number().int().min(0).max(365).optional() }).optional(),
+  spendCap: z.object({ daily: z.number().finite().min(0), monthly: z.number().finite().min(0), warningPct: z.number().finite().min(1).max(100).optional() }).optional(),
   agent: z.object({
     maxSteps: z.number().int().min(1).max(1000).optional(),
     taskMaxSteps: z.number().int().min(1).max(1000).optional(),
@@ -260,7 +278,7 @@ const SettingsPatch = z.object({
     historyMessages: z.number().int().min(10).max(2000).optional(),
     llmRetries: z.number().int().min(0).max(10).optional(),
     continueOnDisconnect: z.boolean().optional(),
-    compactAt: z.number().min(0.5).max(0.98).optional(),
+    compactAt: z.number().finite().min(0.5).max(0.98).optional(),
     generation: generationSchema.optional(),
     rules: z.string().max(20_000).optional(),
   }).optional(),
@@ -271,14 +289,24 @@ const SettingsPatch = z.object({
   image: ImageSettings.optional(),
 }).strict();
 
-const ProjectCreate = z.object({
+export const ProjectCreate = z.object({
   name: z.string().min(1).max(200),
   instructions: z.string().max(50_000).default(""),
   defaultModel: z.string().max(260).default(""),
   // "inherit" (default) = conversations in this project follow Settings.
   defaultPermissionMode: modeOrInherit.default("inherit"),
   permission: policySchema.optional(),
-  kbConfig: z.record(z.unknown()).optional(),
+  kbConfig: z.object({
+    enabled: z.boolean().optional(),
+    global: z.boolean().optional(),
+    topK: z.number().int().min(1).max(50).optional(),
+    useReranker: z.boolean().optional(),
+    rerankerProvider: z.enum(["jina", "cohere", "voyage"]).optional(),
+    rerankerModel: z.string().max(200).optional(),
+    rerankerKeyRef: z.string().max(120).optional(),
+    chunkSize: z.number().int().min(100).max(8000).optional(),
+    chunkOverlap: z.number().int().min(0).max(2000).optional(),
+  }).nullable().optional(),
   generation: generationSchema.optional(),
 });
 const ProjectUpdate = ProjectCreate.partial();
@@ -399,7 +427,7 @@ export function createApp() {
       if (k?.trim()) {
         let host = "";
         try { host = new URL(restSvc.baseUrl || restSvc.custom?.url?.replace(/\{\{[^}]*\}\}/g, "x") || "").hostname; } catch { /* fall back */ }
-        host ||= SERVICE_HOSTS[restSvc.provider] ?? "";
+        host ||= serviceHostFor(kind, restSvc.provider);
         if (!host) throw new HttpError(422, `${kind}: set a Base URL so the key can be bound to it.`);
         restSvc.keyRef = `svc-${kind}`;
         await createSecret(restSvc.keyRef as string, k.trim(), [host]);
@@ -474,8 +502,22 @@ export function createApp() {
       // project's todo rows explicitly or they linger as orphans.
       const convIds = (await db.select({ id: schema.conversations.id })
         .from(schema.conversations).where(eq(schema.conversations.projectId, id))).map((r) => r.id);
-      if (convIds.length) await db.delete(schema.todos).where(inArray(schema.todos.conversationId, convIds));
+      if (convIds.length) {
+        await db.delete(schema.todos).where(inArray(schema.todos.conversationId, convIds));
+        // Conversation-scoped rows have no FK to conversations either.
+        await db.delete(schema.memories)
+          .where(and(eq(schema.memories.scope, "conversation"), inArray(schema.memories.conversationId, convIds)));
+        await db.delete(schema.approvals).where(inArray(schema.approvals.conversationId, convIds));
+        await db.delete(schema.agentRuns).where(inArray(schema.agentRuns.conversationId, convIds));
+        // Tasks keep their history (and schedules keep firing); only the
+        // pointer to the deleted conversation is cleared.
+        await db.update(schema.tasks).set({ conversationId: null })
+          .where(inArray(schema.tasks.conversationId, convIds));
+      }
       await db.delete(schema.conversations).where(eq(schema.conversations.projectId, id));
+      // Agents survive the project, unscoped (projectId null) rather than
+      // pointing at a project that no longer exists.
+      await db.update(schema.agents).set({ projectId: null }).where(eq(schema.agents.projectId, id));
       await db.delete(schema.kbChunks).where(eq(schema.kbChunks.projectId, id));
       await db.delete(schema.kbDocuments).where(eq(schema.kbDocuments.projectId, id));
       await db.delete(schema.memories).where(and(eq(schema.memories.scope, "project"), eq(schema.memories.projectId, id)));
@@ -1412,13 +1454,11 @@ export function createApp() {
     const db = getDb();
     const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, b.conversationId));
     if (!conv) throw new HttpError(404, "Conversation not found");
-    // Same single-run guard as the streaming endpoint: one run per
-    // conversation, on any instance. A direct tool call is refused while
-    // a run is in progress too — it would race the run's own tool calls
-    // and message writes on the same conversation.
-    if (getRun(b.conversationId) || await remoteRunning(b.conversationId)) {
-      throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
-    }
+    // One run per conversation, on any instance. Both paths below claim
+    // the conversation through startRun (an atomic insert/takeover on
+    // agent_runs) rather than check-then-act: a bare "is it running?"
+    // check races a run starting on another instance between the check
+    // and the tool call.
 
     if (b.tool) {
       // The agent layer counts here exactly as in an agent turn: the
@@ -1433,20 +1473,36 @@ export function createApp() {
       }
       const [project] = conv.projectId ? await db.select().from(schema.projects).where(eq(schema.projects.id, conv.projectId)) : [];
       const settings = await loadSettings();
-      const ctx: ToolContext = {
-        policy: policyFor(
-          { permission: conv.permission, mode: Object.keys((conv.permission as object) ?? {}).length ? null : conv.permissionMode },
-          agent ? { mode: agent.permissionMode } : null,
-          project ? { permission: project.permission, mode: project.defaultPermissionMode } : null,
-          settings ? { permission: settings.permission, mode: settings.permissionMode } : null,
-        ),
-        projectId: conv.projectId,
-        conversationId: conv.id,
-        agentId: agent?.id ?? null,
-        emitApproval: async (toolName, input) =>
-          (await requestApproval({ toolName, input, conversationId: conv.id, agentId: agent?.id ?? null, timeoutMs: 5 * 60_000, signal: c.req.raw.signal })) === "approved",
-      };
-      return json(c, await runTool(b.tool, b.input ?? {}, ctx));
+      let toolResult: Awaited<ReturnType<typeof runTool>> | undefined;
+      let toolFailure: Error | undefined;
+      const toolRun = await startRun(b.conversationId, async (signal) => {
+        const ctx: ToolContext = {
+          policy: policyFor(
+            { permission: conv.permission, mode: Object.keys((conv.permission as object) ?? {}).length ? null : conv.permissionMode },
+            agent ? { mode: agent.permissionMode } : null,
+            project ? { permission: project.permission, mode: project.defaultPermissionMode } : null,
+            settings ? { permission: settings.permission, mode: settings.permissionMode } : null,
+          ),
+          projectId: conv.projectId,
+          conversationId: conv.id,
+          agentId: agent?.id ?? null,
+          signal: AbortSignal.any([signal, c.req.raw.signal]),
+          emitApproval: async (toolName, input) =>
+            (await requestApproval({ toolName, input, conversationId: conv.id, agentId: agent?.id ?? null, timeoutMs: 5 * 60_000, signal: AbortSignal.any([signal, c.req.raw.signal]) })) === "approved",
+        };
+        try {
+          toolResult = await runTool(b.tool!, b.input ?? {}, ctx);
+        } catch (e) {
+          toolFailure = e as Error;
+          throw e;
+        }
+      });
+      if (!toolRun) {
+        throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
+      }
+      await toolRun.done;
+      if (toolFailure) throw toolFailure;
+      return json(c, toolResult);
     }
 
     const { runAgentTurn } = await import("./agent");

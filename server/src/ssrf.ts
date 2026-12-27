@@ -210,7 +210,7 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
       if (next.origin !== url.origin) {
         const replaced = opts.onCrossOriginRedirect
           ? opts.onCrossOriginRedirect(url, next, headers)
-          : (() => { const h = new Headers(headers); h.delete("authorization"); h.delete("cookie"); return h; })();
+          : stripSecretHeaders(headers);
         if (!replaced) throw new Error(`Refusing cross-origin redirect to ${next.origin}`);
         headers = replaced;
       }
@@ -248,4 +248,108 @@ async function readCapped(res: Response, maxBytes: number): Promise<{ text: stri
   }
   const bytes = new Uint8Array(Buffer.concat(chunks));
   return { text: new TextDecoder().decode(bytes), bytes, truncated };
+}
+
+// ---------- redirect policy for owner-configured endpoints ----------
+
+/**
+ * Header names that carry credentials. The explicit list covers the
+ * providers OrbitMind talks to; the pattern catches custom headers an
+ * owner configured with a key/token in the name (x-custom-api-key,
+ * x-auth-token, …). Deliberately broad: dropping a harmless header on a
+ * cross-host redirect only costs that one redirected request, while
+ * forwarding a credential costs the credential.
+ */
+const SECRET_HEADER_NAMES = new Set([
+  "authorization", "proxy-authorization", "cookie", "x-api-key",
+  "x-goog-api-key", "api-key", "apikey", "x-auth-token", "auth-token",
+]);
+const SECRET_HEADER_RE = /(key|token|secret|password|passwd|credential|auth)/i;
+
+export function isSecretHeader(name: string): boolean {
+  const n = name.toLowerCase();
+  return SECRET_HEADER_NAMES.has(n) || SECRET_HEADER_RE.test(n);
+}
+
+/** Copy of `headers` with every credential-carrying header removed. */
+export function stripSecretHeaders(headers: Headers): Headers {
+  const out = new Headers();
+  headers.forEach((value, name) => {
+    if (!isSecretHeader(name)) out.set(name, value);
+  });
+  return out;
+}
+
+export interface RedirectFetchOptions extends Omit<RequestInit, "redirect"> {
+  maxRedirects?: number;
+  /** Whole-chain timeout when no `signal` is given. */
+  timeoutMs?: number;
+  /** Injectable for tests; defaults to the global fetch. */
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * fetch() for owner-configured endpoints (LLM providers, service
+ * providers, A2A agents) with a redirect policy that cannot leak the
+ * configured credential:
+ *
+ *  - Redirects are followed manually, at most `maxRedirects` hops
+ *    (default 5). The platform fetch would happily forward custom
+ *    headers like `x-api-key` to whatever host a 30x names.
+ *  - Same-host redirects keep the headers (trailing-slash and
+ *    http→https canonicalization keep working) — except an
+ *    https→http downgrade, which strips credentials.
+ *  - Cross-host redirects strip every credential header (see
+ *    stripSecretHeaders) and the target must pass the SSRF guard:
+ *    the initial URL is owner-configured and may be a private host,
+ *    but a redirect is remote-controlled, so it may not bounce the
+ *    request (or its body) into the internal network.
+ *
+ * Bodies must be strings (or absent) so a 307/308 can resend them.
+ */
+export async function fetchWithRedirectPolicy(
+  rawUrl: string,
+  opts: RedirectFetchOptions = {},
+): Promise<Response> {
+  const { maxRedirects = 5, timeoutMs, fetchImpl = fetch, ...init } = opts;
+  if (init.body !== undefined && init.body !== null && typeof init.body !== "string") {
+    throw new Error("fetchWithRedirectPolicy: body must be a string");
+  }
+  let url = new URL(rawUrl);
+  let method = (init.method ?? "GET").toUpperCase();
+  let body = init.body as string | undefined;
+  let headers = new Headers(init.headers);
+  const signal = init.signal ?? (timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined);
+
+  for (let hop = 0; ; hop++) {
+    const res = await fetchImpl(url.href, { ...init, method, body, headers, redirect: "manual", signal });
+    const location = res.headers.get("location");
+    if (res.status < 300 || res.status >= 400 || !location) return res;
+    await res.body?.cancel().catch(() => {});
+    if (hop >= maxRedirects) throw new Error(`Too many redirects (>${maxRedirects}) from ${new URL(rawUrl).origin}`);
+    const next = new URL(location, url);
+    if (next.protocol !== "http:" && next.protocol !== "https:") {
+      throw new Error(`Refusing redirect to ${next.protocol} URL`);
+    }
+    const crossHost = next.hostname.toLowerCase() !== url.hostname.toLowerCase();
+    const downgrade = url.protocol === "https:" && next.protocol === "http:";
+    if (crossHost) {
+      // Remote-controlled target: no credentials, no internal network.
+      try {
+        await assertSafeUrl(next.href);
+      } catch (e) {
+        throw new Error(`Refusing cross-host redirect to ${next.origin}: ${(e as Error).message}`);
+      }
+      headers = stripSecretHeaders(headers);
+    } else if (downgrade) {
+      headers = stripSecretHeaders(headers);
+    }
+    if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+      if (method !== "HEAD") method = "GET";
+      body = undefined;
+      headers.delete("content-length");
+      headers.delete("content-type");
+    }
+    url = next;
+  }
 }

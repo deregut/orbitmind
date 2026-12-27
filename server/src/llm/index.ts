@@ -1,5 +1,6 @@
 import type { LLMAdapter, AdapterContext } from "./adapters";
 import { openaiAdapter } from "./openai";
+import { fetchWithRedirectPolicy } from "../ssrf";
 import { anthropicAdapter } from "./anthropic";
 import { geminiAdapter } from "./gemini";
 import {
@@ -41,7 +42,7 @@ export async function embedWithProvider(
   // OpenAI-compatible /embeddings endpoint; providers that expose a different
   // embedding API should implement LLMAdapter.embed and callers should route
   // through that instead.
-  const res = await fetch(`${cfg.baseUrl}/embeddings`, {
+  const res = await fetchWithRedirectPolicy(`${cfg.baseUrl}/embeddings`, {
     method: "POST",
     headers: {
       "content-type": "application/json",

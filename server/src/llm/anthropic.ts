@@ -1,4 +1,5 @@
 import { type LLMAdapter, type AdapterContext, type ChatMessage, type LLMRunOptions, sseData, providerError } from "./adapters";
+import { fetchWithRedirectPolicy } from "../ssrf";
 
 interface ClaudeEvent {
   type: string;
@@ -69,7 +70,7 @@ export function anthropicAdapter(cfg: AdapterContext): LLMAdapter {
     id: "anthropic",
     async chat(opts, emit) {
       const base = (cfg.baseUrl || "https://api.anthropic.com").replace(/\/$/, "").replace(/\/v1$/, "");
-      const res = await fetch(`${base}/v1/messages`, {
+      const res = await fetchWithRedirectPolicy(`${base}/v1/messages`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
