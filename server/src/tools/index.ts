@@ -70,6 +70,7 @@ export async function recordFileVersion(relPath: string, opts: { deleted?: boole
   if (!existing) {
     await db.insert(filesTable).values({
       name: rel, source: "local", storageKey: rel, version: snap ? 2 : 1, size: 0, deleted: !!opts.deleted,
+      deletedAt: opts.deleted ? new Date() : null,
       projectId: files.currentProjectId(),
     }).onConflictDoNothing();
     if (!snap) return;
@@ -79,14 +80,37 @@ export async function recordFileVersion(relPath: string, opts: { deleted?: boole
   }
   if (snap) await db.insert(fileVersions).values({ fileId: existing.id, version, storageKey: snap.key, size: snap.size });
   await db.update(filesTable)
-    .set({ version: snap ? version + 1 : version, updatedAt: new Date(), deleted: !!opts.deleted })
+    .set({ version: snap ? version + 1 : version, updatedAt: new Date(), deleted: !!opts.deleted, deletedAt: opts.deleted ? new Date() : null })
     .where(eq(filesTable.id, existing.id));
 }
+
+/** Files in the current scope: the local cache plus, with object storage,
+ *  every file the index knows (they are fetched on first read). */
+export async function listWorkspace(recursive = true): Promise<Array<{ path: string; size: number }>> {
+  const inProject = !!files.currentProjectId();
+  const local = (await files.listFiles(files.workspaceRoot(), recursive))
+    .filter((f) => inProject || !f.path.startsWith("projects/"));
+  if (!files.mirrorEnabled()) return local;
+  const rows = await getDb().select({ name: filesTable.name, size: filesTable.size }).from(filesTable)
+    .where(and(eq(filesTable.source, "local"), eq(filesTable.deleted, false), sameProject()));
+  const seen = new Set(local.map((f) => f.path));
+  const all = [...local];
+  for (const r of rows) {
+    if (seen.has(r.name)) continue;
+    if (!recursive && r.name.includes("/")) continue;
+    // In the shared workspace, project folders belong to their projects.
+    if (!files.currentProjectId() && r.name.startsWith("projects/")) continue;
+    all.push({ path: r.name, size: r.size });
+  }
+  return all.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+files.setWorkspaceLister(() => listWorkspace(true));
 
 async function updateLocalFileSize(relPath: string, content: string): Promise<void> {
   const rel = files.toRel(await files.resolveInWorkspace(relPath));
   await getDb().update(filesTable)
-    .set({ size: Buffer.byteLength(content, "utf8"), deleted: false, updatedAt: new Date() })
+    .set({ size: Buffer.byteLength(content, "utf8"), deleted: false, deletedAt: null, updatedAt: new Date() })
     .where(and(eq(filesTable.name, rel), eq(filesTable.source, "local"), sameProject()));
 }
 
@@ -97,7 +121,7 @@ const handlers: Record<string, ToolHandler> = {
   web_fetch: async (input) => webFetch(str(input.url), num(input.max_chars, 8000, 500, 50_000)),
 
   file_list: async (input) => {
-    const list = await files.listFiles(files.workspaceRoot(), input.recursive !== false);
+    const list = await listWorkspace(input.recursive !== false);
     return list.map((f) => `${f.path}\t${f.size}`).join("\n") || "(empty)";
   },
   file_read: async (input) => files.readText(str(input.path)),
@@ -133,7 +157,7 @@ const handlers: Record<string, ToolHandler> = {
     const path = str(input.path);
     await recordFileVersion(path, { deleted: true });
     await files.deleteFile(path);
-    return `Deleted ${path} (previous version kept in history)`;
+    return `Deleted ${path} (moved to the trash; it can be restored from the Files page)`;
   },
 
   kb_search: async (input, ctx) => {

@@ -8,7 +8,7 @@ repo is enough. All of them need the same variables:
 | `DATABASE_URL` | Neon connection string (pgvector is enabled by the migrations) |
 | `SESSION_SECRET` | `openssl rand -base64 32` |
 | `ENCRYPTION_KEY` | `openssl rand -hex 32` |
-| `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET` | Object storage. Needed on serverless platforms, which have no lasting disk. |
+| `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET` | Object storage (e.g. Neon). When set and the bucket passes the startup check (write, read back, delete a test object), every workspace file, version and upload is stored there and the disk is only a cache. Not set, or the check fails: files are kept in `WORKSPACE_ROOT` (`/workspace`), and the Files page says why. |
 | `SCHEDULER_TOKEN` | Only for Vercel (see below) |
 
 On Windows without openssl:

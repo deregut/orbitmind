@@ -40,6 +40,7 @@ interface Settings {
   memory?: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean; extractScope?: "auto" | "global" | "project" };
   spendCap?: { daily: number; monthly: number; warningPct?: number };
   agent?: AgentLimits;
+  files?: { trashDays?: number };
   locale?: string;
   search?: ServiceCfg;
   embedding?: ServiceCfg;
@@ -313,6 +314,16 @@ export function SettingsPage() {
             <Select className="w-full" value={s.memory!.extractScope ?? "auto"} onChange={(e) => up({ memory: { ...s.memory!, extractScope: e.target.value as "auto" | "global" | "project" } })}>
               {(["auto", "global", "project"] as const).map((x) => <option key={x} value={x}>{t(`settings.extractScope.${x}`)}</option>)}
             </Select>
+          </Field>
+        </div>
+      </Card>
+
+      <Card>
+        <CardHeader>{t("settings.files")}</CardHeader>
+        <div className="grid md:grid-cols-3 gap-3">
+          <Field label={t("settings.trashDays")}>
+            <Input type="number" min={0} max={365} value={s.files?.trashDays ?? 7}
+              onChange={(e) => up({ files: { trashDays: Math.max(0, Math.min(365, Number(e.target.value) || 0)) } })} />
           </Field>
         </div>
       </Card>

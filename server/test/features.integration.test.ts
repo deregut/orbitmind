@@ -116,7 +116,7 @@ async function waitPending(kind: string, conversationId: string) {
 
 describe.skipIf(!hasDb)("new features", () => {
   beforeAll(async () => {
-    process.env.ENCRYPTION_KEY ??= "e".repeat(64);
+    process.env.ENCRYPTION_KEY = "e".repeat(64); // same key as the other DB tests (they share the vault table)
     process.env.WORKSPACE_ROOT = await mkdtemp(path.join(os.tmpdir(), "om-feat-"));
     await runMigrations();
     registerAdapter("mock-feat", () => mockAdapter());

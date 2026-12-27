@@ -491,6 +491,8 @@ export interface Settings {
   spendCap: SpendCap;
   /** Agent loop limits; every field optional, see AGENT_DEFAULTS. */
   agent?: AgentLimits;
+  /** Deleted files wait in the trash this many days (0 = delete at once). */
+  files?: { trashDays?: number };
   locale: string;
   search?: SearchConfig;
   embedding?: EmbeddingConfig;

@@ -379,6 +379,26 @@ const MIGRATIONS: Array<{ id: string; statements: string[] }> = [
        WHERE files_root IS NULL OR trim(files_root) = ''`,
     ],
   },
+  {
+    // Trash: files deleted before now start their retention today.
+    id: "0017_file_trash",
+    statements: [
+      `ALTER TABLE files ADD COLUMN IF NOT EXISTS deleted_at timestamptz`,
+      `UPDATE files SET deleted_at = now() WHERE deleted AND deleted_at IS NULL`,
+      `CREATE INDEX IF NOT EXISTS files_trash_idx ON files (deleted_at) WHERE deleted`,
+      `CREATE INDEX IF NOT EXISTS files_project_idx ON files (project_id, deleted)`,
+    ],
+  },
+  {
+    // The same path in two projects is two files (the old index was on name
+    // alone, so the second project's file was silently not recorded).
+    id: "0018_files_unique_per_project",
+    statements: [
+      `DROP INDEX IF EXISTS files_local_name_idx`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS files_local_scope_name_idx ON files (COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::uuid), name) WHERE source = 'local'`,
+      `CREATE INDEX IF NOT EXISTS file_versions_file_idx ON file_versions (file_id, version)`,
+    ],
+  },
 ];
 
 export const MIGRATION_IDS = MIGRATIONS.map((m) => m.id);

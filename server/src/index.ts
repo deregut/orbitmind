@@ -2,6 +2,8 @@ import { serve } from "@hono/node-server";
 import { loadEnvConfig } from "./config";
 import { createApp } from "./app";
 import { runMigrations } from "./db/migrate";
+import { probeObjectStorage } from "./storage";
+import { syncWorkspaceToObjectStorage } from "./file-trash";
 import { closeDb } from "./db/client";
 import { schedulerTick, drainTasks } from "./scheduler";
 import { drainRuns } from "./runs";
@@ -25,6 +27,9 @@ async function main() {
     console.error("[orbitmind] migration failed:", (e as Error).message);
     process.exit(1);
   }
+
+  await probeObjectStorage();
+  syncWorkspaceToObjectStorage().catch((e) => console.warn("[storage] initial sync failed:", (e as Error).message));
 
   const app = createApp();
   const server = serve({ fetch: app.fetch, port: PORT, hostname: "0.0.0.0" }, (info) =>
