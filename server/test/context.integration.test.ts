@@ -24,6 +24,9 @@ async function patchSettings(patch: Record<string, unknown>) {
   const data = { ...((row?.data as object) ?? { models: [], defaultModel: "", kb: { enabled: false, global: false, topK: 3 }, spendCap: { daily: 0, monthly: 0 }, locale: "en" }), memory: { enabled: false, topK: 3, autoExtract: false, autoSummarize: false }, ...patch };
   if (row) await db.update(settingsTable).set({ data }).where(eq(settingsTable.id, "singleton"));
   else await db.insert(settingsTable).values({ id: "singleton", data, updatedAt: new Date() });
+  // Direct DB writes bypass the settings API; drop the read cache the
+  // way PUT /api/settings does.
+  (await import("../src/llm/config")).invalidateSettingsCache();
 }
 
 describe.skipIf(!hasDb)("context compaction, parameters and rules", () => {

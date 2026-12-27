@@ -41,7 +41,9 @@ import { clientForId, clearMCPToolCache } from "./mcp/registry";
 import { policyFor } from "./agent";
 import { startRun, getRun, stopRun, snapshot, activeRuns, remoteRunning, followRemote, type LiveRun } from "./runs";
 import { MAX_STEPS_CAP } from "@orbitmind/shared";
-import { loadSettings, providerApiType } from "./llm/config";
+import { loadSettings, providerApiType, invalidateSettingsCache } from "./llm/config";
+import { invalidateSkillsCache } from "./skills";
+import { compress } from "hono/compress";
 
 // ---------- validation helpers ----------
 const uuid = z.string().uuid();
@@ -385,6 +387,11 @@ export function createApp() {
   if (env.webOrigins.length) {
     app.use("/api/*", cors({ credentials: true, origin: (o) => (env.webOrigins.includes(o) ? o : null) }));
   }
+  // Gzip/deflate for JSON + static assets (the bundle and long message
+  // lists were sent raw). Hono's compressible-type filter excludes
+  // text/event-stream, so SSE streaming is never buffered by compression;
+  // responses under the 1 KB threshold are left alone.
+  app.use("*", compress());
   app.use("/api/*", authMiddleware());
 
   app.get("/api/version", async (c) => c.json(await versionInfo(c.req.query("refresh") === "1")));
@@ -444,6 +451,7 @@ export function createApp() {
     if (patch.permissionMode && !patch.permission) delete next.permission;
     if (patch.agent) next.agent = { ...((current.agent as object) ?? {}), ...patch.agent };
     await db.update(schema.settingsTable).set({ data: next, updatedAt: new Date() }).where(eq(schema.settingsTable.id, "singleton"));
+    invalidateSettingsCache();
     // A provider/service removed in this save leaves its vault secret
     // behind; delete the settings-owned refs nothing references any more.
     // Best-effort: the save already succeeded, so a cleanup failure only
@@ -934,10 +942,12 @@ export function createApp() {
     const data = { name, description: b.description, content: b.content, files: b.files };
     await getDb().insert(schema.skillsTable).values({ name, data, updatedAt: new Date() })
       .onConflictDoUpdate({ target: schema.skillsTable.name, set: { data, updatedAt: new Date() } });
+    invalidateSkillsCache();
     return c.json({ ok: true });
   });
   app.delete("/api/skills/:name", async (c) => {
     await getDb().delete(schema.skillsTable).where(eq(schema.skillsTable.name, c.req.param("name")));
+    invalidateSkillsCache();
     return c.json({ ok: true });
   });
 
@@ -971,10 +981,12 @@ export function createApp() {
     const b = await body(c, z.object({ enabled: z.boolean().optional(), headers: z.record(z.string()).optional() }));
     const [row] = await getDb().update(schema.mcpConnections).set(b).where(eq(schema.mcpConnections.id, idParam(c))).returning();
     if (!row) throw new HttpError(404, "Not found");
+    clearMCPToolCache();
     return json(c, row);
   });
   app.delete("/api/mcp/:id", async (c) => {
     await getDb().delete(schema.mcpConnections).where(eq(schema.mcpConnections.id, idParam(c)));
+    clearMCPToolCache();
     return c.json({ ok: true });
   });
 
@@ -1308,8 +1320,10 @@ export function createApp() {
 
   // ---------- usage ----------
   app.get("/api/usage", async (c) => {
-    const summary = await getUsageSummary(c.req.query("month"));
-    const caps = await checkSpendCaps();
+    const [summary, caps] = await Promise.all([
+      getUsageSummary(c.req.query("month")),
+      checkSpendCaps(),
+    ]);
     return c.json({ summary, caps });
   });
 
@@ -1337,7 +1351,12 @@ export function createApp() {
   app.post("/api/backups", async (c) => json(c, await createBackup()));
   app.post("/api/backups/restore", async (c) => {
     const b = await body(c, z.object({ storageKey: z.string().min(1).max(512) }));
-    return json(c, { ok: true, ...(await restoreBackup(b.storageKey)) });
+    const restored = await restoreBackup(b.storageKey);
+    // The restore replaced settings/skills/MCP rows wholesale.
+    invalidateSettingsCache();
+    invalidateSkillsCache();
+    clearMCPToolCache();
+    return json(c, { ok: true, ...restored });
   });
 
   // ---------- chat (streaming) ----------
@@ -1392,11 +1411,17 @@ export function createApp() {
    *  agent.continueOnDisconnect is off; POST /api/chat/stop/:id aborts it. */
   app.post("/api/chat/stream", async (c) => {
     const b = await body(c, ChatStream);
-    const [conv] = await getDb().select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.id, b.conversationId));
+    // Independent checks in parallel (settings usually from cache): they
+    // used to stack three sequential round trips before the run started.
+    const [[conv], remote, settings] = await Promise.all([
+      getDb().select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.id, b.conversationId)),
+      getRun(b.conversationId) ? Promise.resolve(true) : remoteRunning(b.conversationId),
+      loadSettings(),
+    ]);
     if (!conv) throw new HttpError(404, "Conversation not found");
-    if (getRun(b.conversationId) || await remoteRunning(b.conversationId)) throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
+    if (remote) throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
     const { runAgentTurn, agentLimits } = await import("./agent");
-    const keepGoing = agentLimits(await loadSettings()).continueOnDisconnect;
+    const keepGoing = agentLimits(settings).continueOnDisconnect;
     const run = await startRun(b.conversationId, async (signal, emit) => {
       await runAgentTurn({
         conversationId: b.conversationId,

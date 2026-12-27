@@ -334,6 +334,7 @@ export function authRoutes() {
       .returning({ id: settingsTable.id });
     if (inserted.length === 0) return c.json({ error: "Already set up." }, 409);
     invalidateAuthCache();
+    (await import("./llm/config")).invalidateSettingsCache();
     setSessionCookie(c, await issueToken(authFingerprint(auth)));
     return c.json({ ok: true });
   });
@@ -385,6 +386,7 @@ export function authRoutes() {
       .set({ data: { ...(rows[0]!.data as object), ownerAuth: next }, updatedAt: new Date() })
       .where(eq(settingsTable.id, "singleton"));
     invalidateAuthCache();
+    (await import("./llm/config")).invalidateSettingsCache();
     setSessionCookie(c, await issueToken(authFingerprint(next)));
     return c.json({ ok: true });
   });
