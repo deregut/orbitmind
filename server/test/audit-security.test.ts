@@ -97,6 +97,29 @@ describe("login throttle key", () => {
   });
 });
 
+describe("login throttle key on Pxxl", () => {
+  const peer = "10.42.0.7";
+  it("uses X-Pxxl-Client-IP when the request comes from Pxxl's proxy", () => {
+    expect(loginThrottleKey({ trustProxy: false, remoteAddress: peer, pxxlProxyPeer: peer, pxxlClientIp: "203.0.113.5" }))
+      .toBe("203.0.113.5");
+    // IPv4-mapped peer address still matches.
+    expect(loginThrottleKey({ trustProxy: false, remoteAddress: `::ffff:${peer}`, pxxlProxyPeer: peer, pxxlClientIp: "203.0.113.5" }))
+      .toBe("203.0.113.5");
+  });
+
+  it("ignores X-Pxxl-Client-IP from anyone but the proxy", () => {
+    expect(loginThrottleKey({ trustProxy: false, remoteAddress: "198.51.100.9", pxxlProxyPeer: peer, pxxlClientIp: "203.0.113.5" }))
+      .toBe("198.51.100.9");
+    // Not on Pxxl (no PXXL_PROXY_PEER): the header means nothing.
+    expect(loginThrottleKey({ trustProxy: false, remoteAddress: peer, pxxlClientIp: "203.0.113.5" })).toBe(peer);
+  });
+
+  it("falls back to the usual rules when the header is missing", () => {
+    expect(loginThrottleKey({ trustProxy: false, remoteAddress: peer, pxxlProxyPeer: peer })).toBe(peer);
+    expect(loginThrottleKey({ trustProxy: true, forwardedFor: "1.2.3.4", remoteAddress: peer, pxxlProxyPeer: peer })).toBe("1.2.3.4");
+  });
+});
+
 describe("memory visibility (update/delete scope)", () => {
   const ctx = { projectId: "p1", conversationId: "c1" };
 

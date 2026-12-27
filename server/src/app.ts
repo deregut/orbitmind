@@ -1149,10 +1149,15 @@ export function createApp() {
       const ac = new AbortController();
       stream.onAbort(() => ac.abort());
       const send = (data: unknown) => stream.writeSSE({ data: JSON.stringify(data) }).catch(() => {});
+      // Proxies in front (Cloudflare on Pxxl's built-in domains) drop a
+      // connection idle for ~100 s; a comment line keeps it open.
+      const keepAlive = setInterval(() => { void stream.write(": ping\n\n").catch(() => {}); }, 15_000);
       try {
         await postGroupMessage(id, b.content, { ...b, signal: ac.signal, onEvent: (e) => { void send(e); } });
       } catch (e) {
         await send({ type: "error", message: (e as Error).message });
+      } finally {
+        clearInterval(keepAlive);
       }
     });
   });
@@ -1424,7 +1429,12 @@ export function createApp() {
           stream.onAbort(() => ac.abort());
           const send = (e: unknown) => stream.writeSSE({ data: JSON.stringify(e) }).catch(() => {});
           await send({ type: "attached", remote: true });
-          await followRemote(id, send, ac.signal);
+          const keepAlive = setInterval(() => { void stream.write(": ping\n\n").catch(() => {}); }, 15_000);
+          try {
+            await followRemote(id, send, ac.signal);
+          } finally {
+            clearInterval(keepAlive);
+          }
           await send({ type: "remote_end" });
         });
       }

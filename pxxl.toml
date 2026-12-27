@@ -1,0 +1,12 @@
+# Pxxl (https://pxxl.app). Connect this repository and pick the `pxxl` branch.
+#
+# The root has a Dockerfile, so Pxxl builds that image and skips framework
+# detection: [build], [packages], [env] and [functions] would not apply here.
+# The single container serves the web UI and /api/* on $PORT (Pxxl sets it),
+# listening on 0.0.0.0, and runs the scheduler in-process. See DEPLOY.md
+# ("Pxxl") for the variables and the dashboard settings.
+#
+# No routing rules on purpose: the app does its own SPA fallback, and an edge
+# rewrite such as /(.*) -> /index.html would hide the API. vercel.json is
+# removed on this branch because Pxxl reads its rewrites too.
+version = 1

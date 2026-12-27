@@ -139,19 +139,37 @@ const failures = new Map<string, { count: number; until: number }>();
  * frame another address). By default the bucket is the TCP remote address;
  * when that is unavailable (tests, non-Node runtimes) every attempt shares
  * the fixed "local" bucket, which throttles harder, never softer.
+ *
+ * Pxxl: every request reaches the app from Pxxl's proxy (PXXL_PROXY_PEER),
+ * which sets X-Pxxl-Client-IP itself and replaces any value the visitor sent.
+ * That header is used only when the TCP peer really is that proxy, so it
+ * works without TRUST_PROXY and cannot be spoofed by a direct connection.
  */
 export function loginThrottleKey(input: {
   trustProxy: boolean;
   forwardedFor?: string | null;
   realIp?: string | null;
   remoteAddress?: string | null;
+  /** PXXL_PROXY_PEER: the address Pxxl's proxy connects from. */
+  pxxlProxyPeer?: string | null;
+  /** X-Pxxl-Client-IP header of the request. */
+  pxxlClientIp?: string | null;
 }): string {
+  const peer = normalizeAddr(input.pxxlProxyPeer);
+  const pxxlIp = input.pxxlClientIp?.trim();
+  if (peer && pxxlIp && normalizeAddr(input.remoteAddress) === peer) return pxxlIp;
   if (input.trustProxy) {
     const fwd = input.forwardedFor?.split(",")[0]?.trim();
     if (fwd) return fwd;
     if (input.realIp?.trim()) return input.realIp.trim();
   }
   return input.remoteAddress?.trim() || "local";
+}
+
+/** Strip an IPv4-mapped IPv6 prefix (::ffff:1.2.3.4) so addresses compare equal. */
+function normalizeAddr(a?: string | null): string {
+  const v = (a ?? "").trim().toLowerCase();
+  return v.startsWith("::ffff:") && v.includes(".") ? v.slice(7) : v;
 }
 
 function clientKey(c: Context): string {
@@ -166,6 +184,8 @@ function clientKey(c: Context): string {
     forwardedFor: c.req.header("x-forwarded-for"),
     realIp: c.req.header("x-real-ip"),
     remoteAddress,
+    pxxlProxyPeer: process.env.PXXL_PROXY_PEER,
+    pxxlClientIp: c.req.header("x-pxxl-client-ip"),
   });
 }
 function throttled(key: string): number {

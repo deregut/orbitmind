@@ -121,11 +121,13 @@ Migrations are embedded and run automatically at boot (idempotent). No manual
 
 ---
 
-## Deployment on serverless (Cloudflare / Vercel / Netlify)
+## Deployment on serverless (Cloudflare / Vercel / Netlify) and Pxxl
 
 `wrangler.toml`, `vercel.json` and `netlify.toml` are in the repository root,
 so each platform picks up its config when you import the repo. Step-by-step
-for every platform: [`DEPLOY.md`](DEPLOY.md).
+for every platform: [`DEPLOY.md`](DEPLOY.md). For [Pxxl](https://pxxl.app),
+deploy the `pxxl` branch: it builds the Dockerfile and carries `pxxl.toml`
+(see DEPLOY.md, "Pxxl").
 The backend is a plain Hono app (Neon HTTP driver + `aws4fetch`), so it mounts
 as a serverless function; the frontend is a static build. In serverless, drive
 the scheduler with a platform cron calling `POST /api/scheduler/tick?wait=1`
@@ -148,6 +150,6 @@ server/              Hono backend (auth, adapters, tools, scheduler, backup, vau
 web/                 React + Vite + Tailwind + shadcn/ui frontend (PWA)
 Dockerfile, docker-compose.yml   Docker (any host)
 wrangler.toml, worker.ts         Cloudflare Workers
-vercel.json, api/                Vercel
+vercel.json, api/                Vercel (main branch only)
 netlify.toml, netlify/functions/ Netlify
 ```
