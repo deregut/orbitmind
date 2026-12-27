@@ -38,6 +38,7 @@ export async function embedWithProvider(
   cfg: AdapterContext,
   model: string,
   texts: string[],
+  signal?: AbortSignal,
 ): Promise<number[][]> {
   // OpenAI-compatible /embeddings endpoint; providers that expose a different
   // embedding API should implement LLMAdapter.embed and callers should route
@@ -49,6 +50,8 @@ export async function embedWithProvider(
       authorization: `Bearer ${cfg.apiKey}`,
     },
     body: JSON.stringify({ model, input: texts }),
+    signal,
+    timeoutMs: 60_000,
   });
   if (!res.ok) throw new Error(`Embedding ${res.status}: ${await res.text()}`);
   const json = (await res.json()) as { data: Array<{ embedding: number[] }> };

@@ -337,14 +337,17 @@ const AgentCreate = z.object({
 
 function json(c: Context, v: unknown) { return c.json(v as object); }
 
-async function refreshMcpTools(id: string): Promise<{ tools: string[] }> {
+async function refreshMcpTools(id: string): Promise<{ tools: string[]; url: string }> {
   clearMCPToolCache();
   const found = await clientForId(id);
   if (!found) throw new HttpError(404, "Not found");
   try {
     const tools = (await found.client.listTools()).map((t) => t.name);
-    await getDb().update(schema.mcpConnections).set({ tools }).where(eq(schema.mcpConnections.id, id));
-    return { tools };
+    // Persist the URL that actually worked (the http client may have
+    // appended /mcp after a 404), so the stored connection is correct.
+    const url = found.client.effectiveUrl() || found.row.url;
+    await getDb().update(schema.mcpConnections).set({ tools, url }).where(eq(schema.mcpConnections.id, id));
+    return { tools, url };
   } finally {
     await found.client.close().catch(() => {});
   }
@@ -955,7 +958,7 @@ export function createApp() {
     const [row] = await getDb().insert(schema.mcpConnections).values({ ...rest, tools: [] }).returning();
     // Try to list its tools right away; a failure is shown on the card.
     const refreshed = await refreshMcpTools(row!.id).catch((e) => ({ error: (e as Error).message }));
-    return json(c, { ...row, ...(("error" in refreshed) ? { error: refreshed.error } : { tools: refreshed.tools }) });
+    return json(c, { ...row, ...(("error" in refreshed) ? { error: refreshed.error } : { tools: refreshed.tools, url: refreshed.url }) });
   });
   app.post("/api/mcp/:id/refresh", async (c) => {
     try {

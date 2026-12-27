@@ -1,4 +1,4 @@
-import { type LLMAdapter, type AdapterContext, type ToolCallParam, sseData, providerError } from "./adapters";
+import { type LLMAdapter, type AdapterContext, type ToolCallParam, sseData, providerError, llmRequestSignal } from "./adapters";
 import { fetchWithRedirectPolicy } from "../ssrf";
 
 interface OpenAIResponseChunk {
@@ -59,6 +59,8 @@ export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
           }))
         : undefined;
 
+      const req = llmRequestSignal("OpenAI", opts.signal);
+      try {
       const res = await fetchWithRedirectPolicy(`${base}/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${cfg.apiKey}` },
@@ -73,15 +75,16 @@ export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
           stream: true,
           stream_options: { include_usage: true },
         }),
-        signal: opts.signal,
+        signal: req.signal,
       });
+      req.headersReceived();
       if (!res.ok) throw await providerError("OpenAI", res);
       if (!res.body) throw new Error("No response body");
 
       let finishReason = "stop";
       // Usage arrives in a final chunk with empty `choices` after
       // finish_reason, so read until [DONE] instead of returning early.
-      for await (const payload of sseData(res.body)) {
+      for await (const payload of sseData(res.body, { signal: opts.signal, provider: "OpenAI" })) {
         if (payload === "[DONE]") break;
         let json: OpenAIResponseChunk;
         try { json = JSON.parse(payload); } catch { continue; }
@@ -97,6 +100,11 @@ export function openaiAdapter(cfg: AdapterContext): LLMAdapter {
         }
       }
       emit({ type: "done", finishReason });
+      } catch (e) {
+        throw req.translate(e);
+      } finally {
+        req.dispose();
+      }
     },
   };
 }

@@ -2,7 +2,8 @@ import type { EmbeddingConfig, Settings } from "@orbitmind/shared";
 import { callCustom, keyFor, providerFetch, trimSlash, apiUrl, estimateInputTokens, recordProviderUsage } from "./http";
 import { assertWithinSpendCap } from "../usage";
 import { embedTexts, hashEmbedding, HASH_EMBED_DIM } from "../llm/embeddings";
-import { loadSettings, resolveEmbedProvider } from "../llm/config";
+import { loadSettings, resolveEmbedProvider, MissingProviderKeyError } from "../llm/config";
+import { hostOfTarget } from "../vault";
 
 export type EmbedPurpose = "document" | "query";
 
@@ -35,16 +36,18 @@ const DEFAULT_BASE: Record<string, string> = {
 
 interface BatchResult { vectors: number[][]; reportedTokens?: number }
 
-async function embedBatch(cfg: EmbeddingConfig, texts: string[], purpose: EmbedPurpose): Promise<BatchResult> {
+async function embedBatch(cfg: EmbeddingConfig, texts: string[], purpose: EmbedPurpose, signal?: AbortSignal): Promise<BatchResult> {
   const model = cfg.model ?? "";
   const base = cfg.baseUrl ? trimSlash(cfg.baseUrl) : "";
   const target = cfg.provider === "custom" ? cfg.custom?.url ?? "" : base || DEFAULT_BASE[cfg.provider] || "";
   const key = cfg.provider === "hash" ? "" : await keyFor(cfg.keyRef, target);
+  if (cfg.provider !== "hash" && cfg.keyRef && !key) throw new MissingProviderKeyError(cfg.keyRef, hostOfTarget(target));
   const dims = cfg.dimensions && cfg.dimensions > 0 ? cfg.dimensions : undefined;
   const json = (body: unknown, headers: Record<string, string> = {}) => ({
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
+    signal,
   });
 
   switch (cfg.provider) {
@@ -96,7 +99,7 @@ async function embedBatch(cfg: EmbeddingConfig, texts: string[], purpose: EmbedP
     }
     case "custom": {
       if (!cfg.custom) throw new Error("Custom embedding provider is not configured");
-      const out = await callCustom("Custom embed", cfg.custom, { texts, model, purpose, dimensions: dims ?? null }, cfg.keyRef);
+      const out = await callCustom("Custom embed", cfg.custom, { texts, model, purpose, dimensions: dims ?? null }, cfg.keyRef, undefined, signal);
       return { vectors: checkVectors("Custom embed", out, texts.length) };
     }
     default:
@@ -123,23 +126,38 @@ export function clearQueryEmbeddingCache(): void {
   queryCache.clear();
 }
 
-export async function embed(texts: string[], purpose: EmbedPurpose = "document", settings?: Settings | null): Promise<EmbedOutput> {
+export async function embed(texts: string[], purpose: EmbedPurpose = "document", settings?: Settings | null, signal?: AbortSignal): Promise<EmbedOutput> {
   if (texts.length === 0) return { vectors: [], provider: "none", model: "" };
   const s = settings === undefined ? await loadSettings().catch(() => null) : settings;
   if (purpose === "query" && texts.length === 1) {
     const key = JSON.stringify([s?.embedding ?? null, s?.models?.map((m) => [m.id, m.embeddingModel, m.baseUrl]) ?? null, texts[0]]);
     const hit = queryCache.get(key);
-    if (hit && Date.now() - hit.at < QUERY_CACHE_MS) return hit.out;
+    if (hit && Date.now() - hit.at < QUERY_CACHE_MS) return raceAbort(hit.out, signal);
+    // The cached computation is shared, so it is not tied to one caller's
+    // signal (one run stopping must not poison the cache for others); it is
+    // still bounded by the per-request timeouts, and this caller can stop
+    // waiting via raceAbort.
     const out = embedUncached(texts, purpose, s);
     queryCache.set(key, { at: Date.now(), out });
     out.catch(() => queryCache.delete(key));
     if (queryCache.size > QUERY_CACHE_MAX) queryCache.delete(queryCache.keys().next().value!);
-    return out;
+    return raceAbort(out, signal);
   }
-  return embedUncached(texts, purpose, s);
+  return embedUncached(texts, purpose, s, signal);
 }
 
-async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings | null): Promise<EmbedOutput> {
+/** Reject as soon as `signal` aborts, without cancelling the shared work. */
+function raceAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" })), { once: true })),
+  ]);
+}
+
+async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings | null, signal?: AbortSignal): Promise<EmbedOutput> {
   const cfg = s?.embedding;
   if (cfg && cfg.provider !== "auto") {
     if (cfg.provider !== "hash") await assertWithinSpendCap();
@@ -147,7 +165,7 @@ async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings
     let reported = 0;
     let allReported = true;
     for (let i = 0; i < texts.length; i += BATCH) {
-      const batch = await embedBatch(cfg, texts.slice(i, i + BATCH), purpose);
+      const batch = await embedBatch(cfg, texts.slice(i, i + BATCH), purpose, signal);
       vectors.push(...batch.vectors);
       if (batch.reportedTokens === undefined) allReported = false;
       else reported += batch.reportedTokens;
@@ -160,9 +178,12 @@ async function embedUncached(texts: string[], purpose: EmbedPurpose, s: Settings
     }
     return { vectors, provider: cfg.provider, model: cfg.model ?? "" };
   }
-  const legacy = await resolveEmbedProvider(s).catch(() => null);
+  const legacy = await resolveEmbedProvider(s).catch((e) => {
+    if (e instanceof MissingProviderKeyError) throw e;
+    return null;
+  });
   if (legacy?.provider?.embeddingModel) await assertWithinSpendCap();
-  const res = await embedTexts(legacy?.provider ?? null, legacy?.apiKey ?? "", texts);
+  const res = await embedTexts(legacy?.provider ?? null, legacy?.apiKey ?? "", texts, signal);
   const provider = res[0]?.provider ?? "hash";
   const model = res[0]?.model ?? "hash";
   if (provider !== "hash") {
