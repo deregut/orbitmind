@@ -48,12 +48,66 @@ export interface TokenSet {
 
 const TIMEOUT_MS = 15_000;
 
+/** Network failures worth one more try: the request most likely never reached the server. */
+const RETRYABLE = new Set([
+  "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "UND_ERR_CLOSED",
+]);
+const RETRY_DELAYS_MS = [400, 1500];
+
+function causeOf(e: unknown): { code?: string; message?: string } {
+  let c = (e as { cause?: unknown })?.cause as { code?: string; message?: string; cause?: unknown } | undefined;
+  // undici nests the socket error one level deeper on some versions.
+  if (c && !c.code && (c.cause as { code?: string } | undefined)?.code) c = c.cause as typeof c;
+  return c ? { code: c.code, message: c.message } : {};
+}
+
+/**
+ * Node's fetch reports every network failure as a bare "fetch failed"; name
+ * the host and the socket error so the owner can tell DNS, TLS, a timeout
+ * and a refused connection apart.
+ */
+export function describeFetchError(url: string, e: unknown): Error {
+  const err = e as Error;
+  if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+    return new Error(`${new URL(url).host} did not answer within ${TIMEOUT_MS / 1000}s (${new URL(url).pathname}).`);
+  }
+  const c = causeOf(e);
+  const detail = [c.code, c.message && c.message !== c.code ? c.message : undefined].filter(Boolean).join(": ");
+  return new Error(`Could not reach ${new URL(url).host}${new URL(url).pathname}: ${err?.message ?? String(e)}${detail ? ` (${detail})` : ""}`);
+}
+
+export function withNetworkRetry(f: FetchFn, delays = RETRY_DELAYS_MS): FetchFn {
+  return async (url, init) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await f(url, init);
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => {});
+          throw Object.assign(new Error(`${new URL(url).host} redirected (HTTP ${res.status}) to ${res.headers.get("location") ?? "?"}; OAuth endpoints must answer directly.`), { final: true });
+        }
+        return res;
+      } catch (e) {
+        if ((e as { final?: boolean }).final) throw e;
+        const code = causeOf(e).code;
+        const timedOut = (e as Error)?.name === "TimeoutError";
+        if (attempt < delays.length && (timedOut || (code && RETRYABLE.has(code)))) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+          continue;
+        }
+        throw describeFetchError(url, e);
+      }
+    }
+  };
+}
+
 async function defaultFetch(): Promise<FetchFn> {
   const f = await getPinnedFetch();
-  return async (url, init) => {
+  return withNetworkRetry(async (url, init) => {
     await assertSafeUrl(url);
-    return f(url, { redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS), ...init }) as Promise<Response>;
-  };
+    // Fresh timeout per attempt; "manual" so a redirect is reported, not hidden in "fetch failed".
+    return f(url, { redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS), ...init }) as Promise<Response>;
+  });
 }
 
 /** Canonical resource URI: lowercase scheme/host, no fragment, no trailing slash. */
