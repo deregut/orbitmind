@@ -71,6 +71,10 @@ export async function deleteSecret(id: string): Promise<void> {
   await getDb().delete(secretsTable).where(eq(secretsTable.id, id));
 }
 
+export async function deleteSecretByName(name: string): Promise<void> {
+  await getDb().delete(secretsTable).where(eq(secretsTable.name, name));
+}
+
 /** Decrypt a secret only if `targetHost` is on its allowlist. */
 export async function resolveSecret(name: string, targetHost: string): Promise<string | null> {
   if (!name || !hostOfTarget(targetHost)) return null;

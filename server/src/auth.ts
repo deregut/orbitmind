@@ -206,6 +206,9 @@ function setSessionCookie(c: Context, token: string): void {
 const PUBLIC_PATHS = [
   /^\/api\/health$/,
   /^\/api\/auth\/(setup|login|logout|status)$/,
+  // OAuth redirect back from an MCP server's authorization server; guarded
+  // by the single-use, unguessable state (mcp/registry.ts completeOAuth).
+  /^\/api\/mcp\/oauth\/callback$/,
 ];
 
 /** Protects every /api route. The scheduler tick also accepts a bearer
