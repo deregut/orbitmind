@@ -7,6 +7,31 @@
 - GitHub Actions 建置卡滿 6 小時：arm64 在 QEMU 模擬下 `pnpm install` 崩潰（Illegal instruction）後掛住。建置階段改用 `--platform=$BUILDPLATFORM` 原生執行（產物只有 JS 與 WASM，與架構無關），只有執行階段依目標架構產生。
 - 工作流程加上 `timeout-minutes: 30`。
 
+### MCP 以 OAuth 登入（#9、#12）
+- 只接受 OAuth 的遠端 MCP（例如 Freestyle `mcp.freestyle.sh/mcp`）可以直接登入：新增時伺服器回 401 就自動轉到授權頁，登入後回到 MCP 頁。
+- 依 MCP 授權規格：401 的 `WWW-Authenticate` → Protected Resource Metadata（RFC 9728）→ 授權伺服器 metadata（RFC 8414 / OIDC），舊伺服器退回 well-known 與預設端點。
+- 動態註冊用戶端（RFC 7591）；不支援時可手動填 client ID / secret。授權碼 + PKCE S256，`resource` 帶 MCP 網址（RFC 8707）。
+- Token 加密存進 vault，只綁定該主機；到期前與遇到 401 時自動 refresh，refresh 失效（`invalid_grant`）就登出並提示重新登入。state 只能用一次。
+- 換 token 等網路錯誤自動重試兩次；仍失敗時顯示主機、路徑與 socket 錯誤碼（例如 `ENOTFOUND`、`UND_ERR_CONNECT_TIMEOUT`），不再只有 `fetch failed`。OAuth 端點回 3xx 會直接說明轉向哪裡。
+
+### Skills 匯入與強制載入（#10、#13）
+- 修正含空白或中文的名稱無法建立 skill。名稱改為 Unicode slug。
+- 可貼上整份 `SKILL.md`，或貼 GitHub / raw 網址匯入；會讀 frontmatter 的 `name`、`description`。錯誤會顯示出來，skill 可編輯、刪除。
+- 系統提示在 skills 清單上方加上強制規則：動手前先對照清單，可能相關就用 `skill_load` 載入，相符的全部載入，照 skill 的步驟做，任務轉向時再對一次。沒有 skill 或沒有 `skill_load` 時不加。
+
+### 每個模型各自的上下文窗口（#11）
+- 設定 → 模型供應商，每個啟用中的模型各有一格上下文窗口（tokens）。順序：模型自己的值 → 供應商預設 → 依模型名稱推測。
+- 「取得模型」會帶入供應商回報的上下文（`context_length`、`max_input_tokens`、`inputTokenLimit` 等），例如 OpenRouter 的 Gemini 1,048,576、GPT-5 400,000。
+- 推測表更新：GPT-5 400K、Grok-4 256K、GLM-4.5 以後 200K、Qwen3-Max / Coder 262,144、MiniMax-M2 204,800 等，其餘 128K。
+- `Context budget (characters)` 改名為 `History trim (characters)`：它只修剪歷史字數，不影響窗口。
+
+### 專案可選用哪些 MCP（#15）
+- 專案編輯視窗列出所有 MCP，預設全勾；取消勾選並儲存後，該專案的對話下一輪起就不帶那些工具。之後新增的 MCP 在每個專案預設是勾選的。
+- Migration 0020 新增 `projects.mcp_disabled`。
+
+### 專案檔案 zip 以專案名稱命名（#14）
+- 在專案裡打包下載，檔名為「專案名稱.zip」，中文名稱也能正確下載（RFC 6266 `filename*`）。專案外仍是 `orbitmind-files-<日期>.zip`。
+
 ### 檔案改存物件儲存、垃圾桶
 
 #### 設好 S3 就用物件儲存，否則用 /workspace
