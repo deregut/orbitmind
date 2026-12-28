@@ -926,7 +926,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
 
   const defaultSteps = opts.kind === "task" ? limits.taskMaxSteps : limits.maxSteps;
   const maxSteps = clampSteps(opts.maxSteps ?? (agent as { maxSteps?: number | null } | undefined)?.maxSteps, defaultSteps);
-  const contextWindow = contextWindowFor(model, resolved?.provider.contextWindow);
+  const contextWindow = contextWindowFor(model, resolved?.provider.contextWindow, resolved?.provider.modelContext);
   // Optional hard character budget (Settings); 0 = token-based only.
   const budget = limits.contextChars ? Math.max(20_000, limits.contextChars - sysPrompt.length) : 0;
   let steps = 0;

@@ -37,6 +37,7 @@ import { trashFile, restoreFile, purgeFile, emptyTrash, reconcile, trashDays, pu
 import { getToolDefinitions } from "./tools";
 import { saveMemory, SCOPES } from "./memory";
 import { createMCPServer } from "./mcp/server";
+import { reportedContext } from "./llm/context";
 import { clientForId, clearMCPToolCache, completeOAuth, connectionForState, deleteOAuthSecrets, publicRow, startOAuth } from "./mcp/registry";
 import { policyFor } from "./agent";
 import { startRun, getRun, stopRun, snapshot, activeRuns, remoteRunning, followRemote, type LiveRun } from "./runs";
@@ -94,6 +95,7 @@ const ProviderSchema = z.object({
   enabled: z.boolean(),
   pricing: z.object({ input: z.number().finite().min(0), output: z.number().finite().min(0) }).optional(),
   contextWindow: z.number().int().min(1024).max(20_000_000).optional(),
+  modelContext: z.record(z.string().min(1).max(200), z.number().int().min(1024).max(20_000_000)).optional(),
 });
 
 /** GenerationParams: every field optional; null clears a field. */
@@ -113,6 +115,12 @@ async function storeProviderKeys(models: Array<z.infer<typeof ProviderSchema>>) 
   const out = [];
   for (const { apiKey, hasKey: _h, ...p } of models) {
     const next = { ...p, defaultModel: p.models?.[0] ?? p.defaultModel };
+    // Keep per-model context windows only for models still enabled.
+    if (next.modelContext) {
+      const on = new Set(p.models ?? []);
+      const kept = Object.fromEntries(Object.entries(next.modelContext).filter(([m]) => on.has(m)));
+      next.modelContext = Object.keys(kept).length ? kept : undefined;
+    }
     const key = apiKey?.trim();
     if (key) {
       let host = "";
@@ -1333,17 +1341,30 @@ export function createApp() {
     const key = b.apiKey?.trim() || (saved?.keyRef ? await keyFor(saved.keyRef, base) : "");
     try {
       let ids: string[];
+      // Context windows the provider reports for its models, by id.
+      const contexts: Record<string, number> = {};
       if (type === "anthropic") {
-        const r = await providerFetch("Anthropic", `${base}/models?limit=1000`, { headers: { "x-api-key": key, "anthropic-version": "2023-06-01" }, timeoutMs: 20_000 }) as { data?: Array<{ id: string }> };
+        const r = await providerFetch("Anthropic", `${base}/models?limit=1000`, { headers: { "x-api-key": key, "anthropic-version": "2023-06-01" }, timeoutMs: 20_000 }) as { data?: Array<Record<string, unknown> & { id: string }> };
         ids = (r.data ?? []).map((m) => m.id);
+        for (const m of r.data ?? []) { const n = reportedContext(m); if (n) contexts[m.id] = n; }
       } else if (type === "gemini") {
-        const r = await providerFetch("Gemini", `${base}/models?pageSize=1000&key=${encodeURIComponent(key)}`, { timeoutMs: 20_000 }) as { models?: Array<{ name: string; supportedGenerationMethods?: string[] }> };
-        ids = (r.models ?? []).filter((m) => m.supportedGenerationMethods?.includes("generateContent") ?? true).map((m) => m.name.replace(/^models\//, ""));
+        const r = await providerFetch("Gemini", `${base}/models?pageSize=1000&key=${encodeURIComponent(key)}`, { timeoutMs: 20_000 }) as { models?: Array<{ name: string; supportedGenerationMethods?: string[]; inputTokenLimit?: number }> };
+        const list = (r.models ?? []).filter((m) => m.supportedGenerationMethods?.includes("generateContent") ?? true);
+        ids = list.map((m) => m.name.replace(/^models\//, ""));
+        for (const m of list) if (typeof m.inputTokenLimit === "number" && m.inputTokenLimit >= 1024) contexts[m.name.replace(/^models\//, "")] = Math.floor(m.inputTokenLimit);
       } else {
-        const r = await providerFetch("Provider", `${base}/models`, { headers: key ? { authorization: `Bearer ${key}` } : {}, timeoutMs: 20_000 }) as { data?: Array<{ id: string }>; models?: Array<{ id?: string; name?: string }> };
-        ids = (r.data ?? r.models ?? []).map((m) => ("id" in m && m.id) || (m as { name?: string }).name || "").filter(Boolean);
+        const r = await providerFetch("Provider", `${base}/models`, { headers: key ? { authorization: `Bearer ${key}` } : {}, timeoutMs: 20_000 }) as { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
+        const list = r.data ?? r.models ?? [];
+        ids = [];
+        for (const m of list) {
+          const id = (typeof m.id === "string" && m.id) || (typeof m.name === "string" && m.name) || "";
+          if (!id) continue;
+          ids.push(id);
+          const n = reportedContext(m);
+          if (n) contexts[id] = n;
+        }
       }
-      return c.json({ ok: true, models: [...new Set(ids)].sort() });
+      return c.json({ ok: true, models: [...new Set(ids)].sort(), contexts });
     } catch (e) {
       return c.json({ ok: false, error: (e as Error).message.replace(key || "\u0000", "***") }, 200);
     }
