@@ -35,9 +35,13 @@ export interface ModelProviderConfig {
   enabled: boolean;
   /** Optional pricing in USD per 1M tokens, used for usage cost + spend caps. */
   pricing?: { input: number; output: number };
-  /** Context window in tokens for this provider's models (empty = a built-in
-   *  guess from the model name, see contextWindowFor). */
+  /** Default context window in tokens for this provider's models (empty = a
+   *  built-in guess from the model name, see contextWindowFor). */
   contextWindow?: number;
+  /** Per-model context windows in tokens, by model id. Filled from the
+   *  provider's model list when it reports one, or typed by the owner; wins
+   *  over contextWindow. */
+  modelContext?: Record<string, number>;
 }
 
 /** Sampling / reasoning parameters. Any level (Settings, project, agent,
@@ -52,22 +56,38 @@ export interface GenerationParams {
   thinkingBudget?: number;
 }
 
-/** Best-effort context window for a model id, in tokens. */
-export function contextWindowFor(model: string, configured?: number): number {
+/** Context window for a model id, in tokens: the per-model value, else the
+ *  provider's default, else a best-effort guess from the model name. */
+export function contextWindowFor(model: string, configured?: number, perModel?: Record<string, number>): number {
+  const own = perModel?.[model];
+  if (own && own > 0) return own;
   if (configured && configured > 0) return configured;
+  return guessContextWindow(model);
+}
+
+/** Best-effort context window from a model id alone, in tokens. */
+export function guessContextWindow(model: string): number {
   const m = model.toLowerCase().replace(/^.*\//, "");
   const table: Array<[RegExp, number]> = [
+    [/grok-4-(fast|1-fast)|grok-4\.1-fast/, 2_000_000],
+    [/llama-?4-scout/, 10_000_000],
+    [/llama-?4-maverick/, 1_048_576],
     [/gemini-(1\.5|2|3)/, 1_048_576],
     [/gpt-4\.1/, 1_047_576],
+    [/qwen.*(long|turbo-latest|plus-latest|flash)|qwen3-coder-plus|qwen-plus-2025/, 1_000_000],
+    [/minimax-(m1|text-01)/, 1_000_000],
     [/gpt-5/, 400_000],
-    [/claude.*(sonnet-4|opus-4|4-5|4-6|4\.5)/, 200_000],
+    [/qwen3-max|qwen3-coder|qwen3-(next|vl|235b-a22b-(instruct|thinking)-2507)/, 262_144],
+    [/grok-4|grok-code/, 256_000],
+    [/kimi-k2|moonshot.*256k/, 256_000],
+    [/minimax-m2/, 204_800],
+    [/glm-4\.[5-9]v?|glm-5/, 200_000],
     [/claude/, 200_000],
     [/^o\d/, 200_000],
     [/gpt-4o|gpt-4-turbo/, 128_000],
-    [/kimi-k2|moonshot.*256k/, 256_000],
-    [/qwen.*(long|turbo|plus|max|qwen3)/, 128_000],
+    [/qwen/, 131_072],
     [/deepseek/, 128_000],
-    [/glm-4\.[56]|glm-4-plus/, 128_000],
+    [/glm-4-plus/, 128_000],
     [/llama-?3\.[1-3]|llama-?4/, 128_000],
     [/mistral-large|mixtral|codestral/, 128_000],
     [/gpt-3\.5/, 16_385],

@@ -8,7 +8,7 @@ import { Input, Textarea } from "../components/ui/input";
 import { Select } from "../components/ui/select";
 import { PermissionSelect } from "../components/PermissionSelect";
 import { GenerationFields } from "../components/GenerationFields";
-import { AGENT_DEFAULTS, type AgentLimits } from "@orbitmind/shared";
+import { AGENT_DEFAULTS, guessContextWindow, type AgentLimits } from "@orbitmind/shared";
 
 interface ProviderConfig {
   id: string;
@@ -22,6 +22,10 @@ interface ProviderConfig {
   apiKey?: string;
   /** USD per 1M tokens; absent (or both 0) = unpriced. */
   pricing?: { input: number; output: number };
+  /** Default context window for this provider's models (tokens). */
+  contextWindow?: number;
+  /** Context window per model id (tokens); wins over contextWindow. */
+  modelContext?: Record<string, number>;
   enabled: boolean;
   [k: string]: unknown;
 }
@@ -271,7 +275,9 @@ export function SettingsPage() {
                 </Field>
 
               </div>
-              <ModelPicker provider={p} enabled={modelsOf(p)} onChange={(models) => setModel(i, { models, defaultModel: undefined })} />
+              <ModelPicker provider={p} enabled={modelsOf(p)} onChange={(models) => setModel(i, { models, defaultModel: undefined })}
+                onContexts={(found) => setModel(i, { modelContext: { ...found, ...(p.modelContext ?? {}) } })} />
+              <ModelContextFields provider={p} models={modelsOf(p)} onChange={(modelContext) => setModel(i, { modelContext })} />
               <div className="grid md:grid-cols-3 gap-2">
                 <Field label={t("settings.contextWindow")}>
                   <Input type="number" min={1024} placeholder={t("settings.contextWindowPh")} value={(p.contextWindow as number | undefined) ?? ""}
@@ -437,7 +443,7 @@ function ChangePasswordCard() {
 }
 
 /** Fetches the provider's model list and lets the owner tick which ones to enable. */
-function ModelPicker({ provider, enabled, onChange }: { provider: ProviderConfig; enabled: string[]; onChange: (models: string[]) => void }) {
+function ModelPicker({ provider, enabled, onChange, onContexts }: { provider: ProviderConfig; enabled: string[]; onChange: (models: string[]) => void; onContexts: (found: Record<string, number>) => void }) {
   const [available, setAvailable] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -446,11 +452,18 @@ function ModelPicker({ provider, enabled, onChange }: { provider: ProviderConfig
 
   const fetchModels = async () => {
     setBusy(true); setError("");
-    const r = await api.post<{ ok: boolean; models?: string[]; error?: string }>("/api/providers/models", {
+    type R = { ok: boolean; models?: string[]; contexts?: Record<string, number>; error?: string };
+    const r = await api.post<R>("/api/providers/models", {
       id: provider.id || undefined, baseUrl: provider.baseUrl || undefined, apiKey: provider.apiKey || undefined,
-    }).catch((e) => ({ ok: false, error: (e as Error).message } as { ok: boolean; models?: string[]; error?: string }));
+    }).catch((e) => ({ ok: false, error: (e as Error).message } as R));
     setBusy(false);
-    if (r.ok) setAvailable(r.models ?? []); else setError(r.error ?? "Failed");
+    if (r.ok) {
+      setAvailable(r.models ?? []);
+      // Remember every reported window; saving keeps only the enabled models'.
+      if (r.contexts && Object.keys(r.contexts).length) {
+        onContexts(r.contexts);
+      }
+    } else setError(r.error ?? "Failed");
   };
 
   const all = [...new Set([...enabled, ...available])];
@@ -479,6 +492,37 @@ function ModelPicker({ provider, enabled, onChange }: { provider: ProviderConfig
         <Input className="h-8" placeholder={t("settings.addModelManually")} value={manual} onChange={(e) => setManual(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && manual.trim()) { toggle(manual.trim(), true); setManual(""); } }} />
       </div>
+    </div>
+  );
+}
+
+/** One context-window field per enabled model. Empty means "use the
+ *  provider default, else the guess from the model name". */
+function ModelContextFields({ provider, models, onChange }: { provider: ProviderConfig; models: string[]; onChange: (v: Record<string, number> | undefined) => void }) {
+  if (!models.length) return null;
+  const own = provider.modelContext ?? {};
+  const set = (m: string, raw: string) => {
+    const next = { ...own };
+    const n = Math.floor(Number(raw));
+    if (raw === "" || !Number.isFinite(n) || n <= 0) delete next[m]; else next[m] = Math.max(1024, n);
+    onChange(Object.keys(next).length ? next : undefined);
+  };
+  return (
+    <div className="space-y-1">
+      <div className="text-xs text-slate-400">{t("settings.modelContext")}</div>
+      <div className="max-h-56 overflow-y-auto grid sm:grid-cols-2 gap-x-4 gap-y-1 border border-ink-700 rounded-lg p-2">
+        {models.map((m) => {
+          const fallback = (provider.contextWindow as number | undefined) || guessContextWindow(m);
+          return (
+            <label key={m} className="flex items-center gap-2 min-w-0">
+              <span className="truncate font-mono text-xs flex-1" title={m}>{m}</span>
+              <Input className="h-7 w-32 text-xs" type="number" min={1024} placeholder={fallback.toLocaleString()}
+                value={own[m] ?? ""} onChange={(e) => set(m, e.target.value)} />
+            </label>
+          );
+        })}
+      </div>
+      <p className="text-xs text-slate-500">{t("settings.modelContextHint")}</p>
     </div>
   );
 }
