@@ -42,7 +42,8 @@ import { policyFor } from "./agent";
 import { startRun, getRun, stopRun, snapshot, activeRuns, remoteRunning, followRemote, type LiveRun } from "./runs";
 import { MAX_STEPS_CAP } from "@orbitmind/shared";
 import { loadSettings, providerApiType, invalidateSettingsCache } from "./llm/config";
-import { invalidateSkillsCache } from "./skills";
+import { invalidateSkillsCache, isValidSkillName, nameFromUrl, parseSkillMarkdown, rawSkillUrl, saveSkill, slugifySkillName } from "./skills";
+import { safeFetch } from "./ssrf";
 import { compress } from "hono/compress";
 
 // ---------- validation helpers ----------
@@ -949,17 +950,45 @@ export function createApp() {
   app.get("/api/skills", async (c) => json(c, (await getDb().select().from(schema.skillsTable)).map((r) => r.data)));
   app.put("/api/skills/:name", async (c) => {
     const name = c.req.param("name");
-    if (!/^[\w.-]{1,64}$/.test(name)) throw new HttpError(400, "Invalid skill name");
+    if (!isValidSkillName(name)) throw new HttpError(400, "Invalid skill name (1-64 letters, digits, _ . -)");
     const b = await body(c, z.object({
       description: z.string().max(2000).default(""),
       content: z.string().max(200_000).default(""),
       files: z.array(z.string().max(500)).max(200).default([]),
     }).passthrough());
-    const data = { name, description: b.description, content: b.content, files: b.files };
-    await getDb().insert(schema.skillsTable).values({ name, data, updatedAt: new Date() })
-      .onConflictDoUpdate({ target: schema.skillsTable.name, set: { data, updatedAt: new Date() } });
-    invalidateSkillsCache();
+    await saveSkill(name, b.description, b.content, b.files);
     return c.json({ ok: true });
+  });
+  /** Add a skill from a pasted SKILL.md, or from a URL that serves one.
+   *  Name and description come from its frontmatter (or first heading). */
+  app.post("/api/skills/import", async (c) => {
+    const b = await body(c, z.object({
+      markdown: z.string().max(200_000).optional(),
+      url: z.string().url().max(2000).optional(),
+      name: z.string().max(200).optional(),
+    }).refine((x) => !!(x.markdown?.trim() || x.url?.trim()), "Paste the SKILL.md or give a URL"));
+    let markdown = b.markdown ?? "";
+    let fallback = "";
+    if (!markdown.trim() && b.url) {
+      const url = rawSkillUrl(b.url);
+      let res;
+      try {
+        res = await safeFetch(url, { headers: { accept: "text/markdown, text/plain, */*" }, maxBytes: 200_000, timeoutMs: 20_000 });
+      } catch (e) {
+        throw new HttpError(422, `Could not fetch ${url}: ${(e as Error).message}`);
+      }
+      if (res.status < 200 || res.status >= 300) throw new HttpError(422, `Could not fetch ${url}: HTTP ${res.status}`);
+      if (res.truncated) throw new HttpError(422, "The file is larger than 200 KB.");
+      if (/<html[\s>]/i.test(res.text.slice(0, 2000))) throw new HttpError(422, `${url} returned a web page, not a Markdown file. Use the file's raw URL.`);
+      markdown = res.text;
+      fallback = nameFromUrl(url);
+    }
+    const parsed = parseSkillMarkdown(markdown, fallback);
+    const name = b.name?.trim() ? slugifySkillName(b.name) : parsed.name;
+    if (!isValidSkillName(name)) throw new HttpError(422, "Could not tell the skill's name: add `name:` frontmatter or a # heading.");
+    const [existing] = await getDb().select().from(schema.skillsTable).where(eq(schema.skillsTable.name, name));
+    await saveSkill(name, parsed.description, parsed.content, ((existing?.data as { files?: string[] })?.files) ?? []);
+    return c.json({ ok: true, name, description: parsed.description, replaced: !!existing });
   });
   app.delete("/api/skills/:name", async (c) => {
     await getDb().delete(schema.skillsTable).where(eq(schema.skillsTable.name, c.req.param("name")));

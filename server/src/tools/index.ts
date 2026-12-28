@@ -21,7 +21,7 @@ import { searchKnowledge, effectiveKbConfig } from "../kb";
 import type { KBConfig } from "@orbitmind/shared";
 import { saveMemory, searchMemories, reembedMemory, memoryVisibleTo, SCOPES, type Scope } from "../memory";
 import { loadSettings } from "../llm/config";
-import { invalidateSkillsCache } from "../skills";
+import { invalidateSkillsCache, isValidSkillName } from "../skills";
 import { effectiveRerank, rerankDocuments } from "../llm/rerank";
 import { embed } from "../providers/embedding";
 import { generateImage } from "../providers/image";
@@ -214,7 +214,7 @@ const handlers: Record<string, ToolHandler> = {
   },
   skill_write: async (input) => {
     const name = str(input.name).trim();
-    if (!/^[\w.-]{1,64}$/.test(name)) return "Skill name must be 1-64 chars of letters, digits, _ . -";
+    if (!isValidSkillName(name)) return "Skill name must be 1-64 chars of letters, digits, _ . -";
     const content = str(input.content);
     const description = str(input.description) || content.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").slice(0, 200) || name;
     const db = getDb();
