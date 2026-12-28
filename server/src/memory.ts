@@ -13,8 +13,8 @@ import { embed, type EmbedPurpose } from "./providers/embedding";
 export type Scope = "global" | "project" | "conversation";
 export const SCOPES: Scope[] = ["global", "project", "conversation"];
 
-async function embedOne(text: string, purpose: EmbedPurpose = "document"): Promise<number[]> {
-  const { vectors } = await embed([text], purpose);
+async function embedOne(text: string, purpose: EmbedPurpose = "document", signal?: AbortSignal): Promise<number[]> {
+  const { vectors } = await embed([text], purpose, undefined, signal);
   return vectors[0]!;
 }
 
@@ -55,8 +55,31 @@ export interface MemoryHit {
   score: number;
 }
 
+export interface MemoryScopeRow {
+  scope: string;
+  projectId?: string | null;
+  conversationId?: string | null;
+}
+
+/**
+ * Visibility rule shared by recall and by memory_update/memory_delete:
+ * global memories are visible everywhere; project memories only inside that
+ * project; conversation memories only inside that conversation. Anything
+ * else (including unknown scopes) is not visible, so a chat in one project
+ * can never read, edit or delete another project's memories by id.
+ */
+export function memoryVisibleTo(
+  mem: MemoryScopeRow,
+  ctx: { projectId?: string | null; conversationId?: string | null },
+): boolean {
+  if (mem.scope === "global") return true;
+  if (mem.scope === "project") return !!ctx.projectId && mem.projectId === ctx.projectId;
+  if (mem.scope === "conversation") return !!ctx.conversationId && mem.conversationId === ctx.conversationId;
+  return false;
+}
+
 /** Entries visible from this context: global + this project + this conversation. */
-export async function searchMemories(query: string, ctx: { projectId?: string | null; conversationId?: string | null }, limit = 6): Promise<MemoryHit[]> {
+export async function searchMemories(query: string, ctx: { projectId?: string | null; conversationId?: string | null }, limit = 6, signal?: AbortSignal): Promise<MemoryHit[]> {
   const params: unknown[] = [];
   const scopeSql: string[] = [`scope = 'global'`];
   if (ctx.projectId) { params.push(ctx.projectId); scopeSql.push(`(scope = 'project' AND project_id = $${params.length})`); }
@@ -72,7 +95,13 @@ export async function searchMemories(query: string, ctx: { projectId?: string | 
     )) as MemoryHit[];
   }
 
-  const emb = await embedOne(q, "query").catch(() => null);
+  // No memories in scope: skip the embedding round-trip.
+  const any = (await runRaw(`SELECT 1 FROM memories WHERE ${where} LIMIT 1`, params)) as unknown[];
+  if (!any.length) return [];
+  const emb = await embedOne(q, "query", signal).catch((e) => {
+    if ((e as Error).name === "AbortError" || signal?.aborted) throw e;
+    return null;
+  });
   if (emb) {
     const vec = toPgVector(emb);
     params.push(vec, emb.length);

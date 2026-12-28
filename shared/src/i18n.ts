@@ -1,8 +1,16 @@
-// Key-based i18n catalog. English is the launch locale. Adding a locale means
-// adding one file to the registry — no other source changes required.
-// No UI string is hardcoded in components; all flow through t().
+// Key-based i18n catalog. English ("en") is the only bundle shipped today,
+// but the registry is built for more: adding a language means adding its
+// bundle (and display label) to LOCALES below — no component changes, since
+// every UI string flows through t(). The persisted settings.locale value is
+// resolved against the registry with resolveLocale(), which falls back to
+// English for unknown or unshipped codes, so stored values stay valid as
+// languages are added.
 
-export type Locale = "en";
+/** A locale code (e.g. "en", later "zh-Hant"). Open string on purpose: the
+ *  registry, not this type, decides which codes are actually available. */
+export type Locale = string;
+
+export const DEFAULT_LOCALE: Locale = "en";
 
 export interface LocaleBundle {
   [key: string]: string;
@@ -101,11 +109,18 @@ const en: LocaleBundle = {
   "project.defaultModel": "Default model",
   "project.defaultPermission": "Default permission mode",
   "project.filesRoot": "File space",
+  "project.files": "Files",
+  "project.mcp": "MCP servers for this project",
+  "project.mcpHint": "Unticked servers' tools are not offered in this project's chats. New servers start ticked.",
+  "project.mcpNone": "No MCP servers yet.",
+  "project.mcpOffGlobally": "off in MCP settings",
+  "project.mcpTools": "{count} tools",
+  "project.folder": "This project's folder in the workspace (created automatically)",
   "project.none": "No project selected",
   "project.noInstructions": "no instructions",
-  "project.permissionAuto": "auto",
-  "project.permissionAsk": "ask",
-  "project.permissionDeny": "deny",
+  "project.permissionAuto": "Auto",
+  "project.permissionAsk": "Ask",
+  "project.permissionDeny": "Read-only",
 
   // Files
   "files.upload": "Upload",
@@ -113,7 +128,21 @@ const en: LocaleBundle = {
   "files.versions": "Versions",
   "files.restore": "Restore",
   "files.versionHistory": "Version history",
-  "files.deleteConfirm": "Delete this file? Its version history will be kept.",
+  "files.deleteConfirm": "Move this file to the trash? It is deleted for good after {days} days.",
+  "files.deleteNowConfirm": "Delete this file now? This cannot be undone.",
+  "files.trash": "Trash",
+  "files.backToFiles": "Files",
+  "files.restoreFromTrash": "Restore",
+  "files.deleteForever": "Delete now",
+  "files.emptyTrash": "Empty trash",
+  "files.emptyTrashConfirm": "Delete everything in the trash now? This cannot be undone.",
+  "files.trashEmpty": "The trash is empty.",
+  "files.purgeOn": "deleted for good on {date}",
+  "files.storageS3": "Stored in object storage ({endpoint})",
+  "files.storageLocal": "Stored on the server's disk (WORKSPACE_ROOT)",
+  "files.storageFailed": "Object storage is configured but not working ({error}); files are kept on the server's disk until it is fixed and the server restarts.",
+  "settings.files": "Files",
+  "settings.trashDays": "Keep deleted files in the trash (days, 0 = delete at once)",
   "files.tools": "{n} tools",
   "files.empty": "No files yet.",
 
@@ -141,6 +170,14 @@ const en: LocaleBundle = {
   "skills.create": "Create skill",
   "skills.description": "Description",
   "skills.files": "Files",
+  "skills.modePaste": "Paste SKILL.md",
+  "skills.modeUrl": "From URL",
+  "skills.pastePlaceholder": "---\nname: my-skill\ndescription: What it does and when to use it\n---\n\n# My skill\n…",
+  "skills.pasteHint": "Name and description are read from the frontmatter (or the first # heading and paragraph).",
+  "skills.urlHint": "A raw Markdown URL, or a GitHub file / folder link (a folder imports its SKILL.md).",
+  "skills.added": "Added skill {name}.",
+  "skills.updated": "Updated skill {name}.",
+  "skills.confirmDelete": "Delete skill {name}?",
 
   // MCP
   "mcp.title": "MCP servers",
@@ -150,8 +187,8 @@ const en: LocaleBundle = {
   "mcp.oauth": "OAuth",
   "mcp.enabled": "Enabled",
   "mcp.connect": "Connect",
-  "mcp.transportHttp": "HTTP",
-  "mcp.transportSse": "SSE",
+  "mcp.transportHttp": "Streamable HTTP",
+  "mcp.transportSse": "SSE (legacy)",
   "mcp.enabledOn": "on",
   "mcp.enabledOff": "off",
   "mcp.namePlaceholder": "name",
@@ -253,6 +290,8 @@ const en: LocaleBundle = {
   "admin.backupDone": "Backup created.",
   "admin.restoreDone": "Restore complete.",
   "admin.restoreConfirm": "Restore will overwrite current data. Continue?",
+  "admin.backupMissing": "Backup created, but {n} file bodies could not be copied (missing). Restoring it will not bring those files back.",
+  "admin.restoreMissing": "Restore complete, but {n} file bodies were missing from the backup and were not restored. Reload the page to see the restored data.",
   "admin.auditLog": "Audit log",
 
   // Backend errors
@@ -278,7 +317,18 @@ const en: LocaleBundle = {
   "files.preview": "Preview",
   "files.downloadZip": "Download all (.zip)",
   "settings.serviceProvider": "Provider",
-  "mcp.tokenPaste": "Access token (optional, paste it here)",
+  "mcp.tokenPaste": "Access token (optional — leave empty to sign in with OAuth)",
+  "mcp.oauthSignIn": "Sign in",
+  "mcp.oauthReauth": "Re-auth",
+  "mcp.oauthDisconnect": "Sign out",
+  "mcp.oauthOn": "OAuth ✓",
+  "mcp.oauthOff": "OAuth: signed out",
+  "mcp.oauthDone": "Signed in to {name}.",
+  "mcp.oauthFailed": "OAuth sign-in failed",
+  "mcp.oauthClientTitle": "OAuth client",
+  "mcp.oauthClientHint": "This server does not support automatic client registration. Register an OAuth app with it using the redirect URL {url}, then enter its client ID (and secret, if it has one).",
+  "mcp.oauthClientId": "Client ID",
+  "mcp.oauthClientSecret": "Client secret (optional)",
   "console.tokenPaste": "API key / token (optional)",
   "chat.defaultModel": "Default model",
   "settings.fetchModels": "Fetch models",
@@ -340,7 +390,7 @@ const en: LocaleBundle = {
   "mcp.toolboxHint": "Expose a chosen set of OrbitMind tools to external MCP clients with a bearer token. Gated tools still wait for approval.",
   "mcp.toolboxes": "MCP server toolboxes",
   "nav.groups": "Group chats",
-  "project.deleteConfirm": "Delete this project?",
+  "project.deleteConfirm": "Delete this project? Its folder and every file in it are deleted too (in object storage as well). This cannot be undone.",
   "project.filesRootPh": "File space folder (optional, e.g. projects/acme)",
   "project.newChat": "New chat",
   "settings.addProvider": "Add provider",
@@ -367,9 +417,65 @@ const en: LocaleBundle = {
   "settings.keyRefPh": "API key",
   "settings.label": "Label",
   "settings.modelPh": "Model",
-  "settings.permAsk": "Ask before risky tools",
-  "settings.permAuto": "Allow all tools",
-  "settings.permDeny": "Deny risky tools",
+  // Permission modes: one wording for every picker (Settings, project, agent, chat).
+  "perm.mode.inherit": "Inherit",
+  "perm.mode.inherit.desc": "Use the next level's setting (conversation → agent → project → Settings).",
+  "perm.mode.ask": "Ask",
+  "perm.mode.ask.desc": "Reading and search run freely; writing files, running code, network requests, deletes and MCP tools wait for your approval.",
+  "perm.mode.auto": "Auto",
+  "perm.mode.auto.desc": "Reading and writing run freely; dangerous tools (web_fetch, http_request, deleting files or memories) still wait for your approval.",
+  "perm.mode.root": "Root (unattended)",
+  "perm.mode.root.desc": "Every tool runs without asking, including dangerous and MCP tools, and the agent never waits for a person. For unattended tasks. SSRF protection, secret domain binding and the spend cap still apply.",
+  "perm.mode.deny": "Read-only",
+  "perm.mode.deny.desc": "Only reading and search; anything that writes, deletes, runs code or calls the network is refused.",
+  "perm.rootConfirm": "Root mode lets the agent run every tool, including deletes and network requests, without asking you. Turn it on?",
+  "settings.agentLimits": "Agent limits",
+  "settings.maxSteps": "Steps per chat turn",
+  "settings.taskMaxSteps": "Steps per task run",
+  "settings.subagentMaxSteps": "Steps per subagent",
+  "settings.maxOutputTokens": "Output tokens per model call",
+  "settings.contextChars": "History trim (characters)",
+  "settings.historyMessages": "History messages per turn",
+  "settings.llmRetries": "Retries on rate limit / server errors",
+  "settings.continueOnDisconnect": "Keep running when the browser disconnects",
+  "settings.agentLimitsHint": "A step is one model call. Past the context budget, older tool output is trimmed; older history is summarized.",
+  "gen.title": "Model parameters",
+  "gen.inherit": "inherit",
+  "gen.providerDefault": "provider default",
+  "gen.temperature": "Temperature",
+  "gen.topP": "Top P",
+  "gen.reasoningEffort": "Reasoning effort",
+  "gen.thinkingBudget": "Thinking budget (tokens)",
+  "gen.effort.minimal": "Minimal",
+  "gen.effort.low": "Low",
+  "gen.effort.medium": "Medium",
+  "gen.effort.high": "High",
+  "gen.hint": "Empty = use the next level (conversation → agent → project → Settings), then the provider default. Reasoning effort: OpenAI o-series / GPT-5 and compatible APIs, Gemini 3. Thinking budget: Claude extended thinking (≥ 1024, replaces temperature) and Gemini 2.5. Parameters a model does not take are not sent.",
+  "settings.rules": "Rules for every agent",
+  "settings.rulesPh": "Standing instructions added to every agent's system prompt, e.g. \"Reply in Traditional Chinese\" or \"Read a file before editing it\".",
+  "settings.compactAt": "Compact context at (% of window)",
+  "settings.contextCharsAuto": "0 = from the model's context window",
+  "settings.contextWindow": "Default context window (tokens)",
+  "settings.contextWindowPh": "per model, see below",
+  "settings.modelContext": "Context window per model (tokens)",
+  "settings.modelContextHint": "Filled from the provider's model list when it reports one (Fetch models); otherwise a guess from the model name. Type a number to override.",
+  "settings.extractScope": "Save extracted memories to",
+  "settings.extractScope.auto": "The project (chats in a project), else global",
+  "settings.extractScope.global": "Global",
+  "settings.extractScope.project": "The project only (skip chats outside projects)",
+  "chat.compacted": "Context compacted",
+  "chat.compactedDetail": "{before} → {after} tokens",
+  "chat.turnUsage": "{steps} steps · {input} in · {output} out",
+  "chat.contextUse": "context {used} / {window}",
+  "chat.remoteRun": "Running on another server instance. Updates every few seconds.",
+  "chat.params": "Parameters",
+  "chat.continue": "Continue",
+  "chat.continuePrompt": "continue",
+  "chat.stoppedMaxSteps": "Stopped at the step limit.",
+  "chat.stoppedError": "The run stopped with an error.",
+  "chat.runningInBackground": "Still running in the background…",
+  "console.maxSteps": "Max steps (empty = Settings default)",
+  "console.permission": "Permission for this agent's runs",
   "settings.priceIn": "Input $ / 1M tokens",
   "settings.priceOut": "Output $ / 1M tokens",
   "settings.providerId": "ID (e.g. openai)",
@@ -382,18 +488,61 @@ const en: LocaleBundle = {
   "settings.test": "Test",
   "settings.typeAuto": "API format: auto",
   "settings.warningPct": "Warn at %",
+  "settings.language": "Language",
+  "settings.languageHint": "Only English is available for now; more languages can be added later. Saved with Settings.",
+  "settings.pricingHint": "Optional. Leave empty or 0 for unpriced: usage then counts tokens only, and the spend cap cannot price this provider.",
+  "settings.currentPassword": "Current password",
+  "settings.newPassword": "New password",
+  "settings.passwordChanged": "Password changed. Other sessions have been signed out.",
+  "settings.changePasswordHint": "At least 10 characters. Changing it signs out every other session.",
+  "settings.kbGlobal": "Include global documents",
+  "settings.kbGlobalHint": "On: search covers global documents plus the current project's. Off: inside a project only that project's documents are searched.",
 };
 
-const BUNDLES: Record<Locale, LocaleBundle> = { en };
-
-export function registerLocale(locale: Locale, bundle: LocaleBundle): void {
-  BUNDLES[locale] = { ...BUNDLES[locale], ...bundle };
+interface LocaleEntry {
+  /** Display name shown in the language selector (in that language). */
+  label: string;
+  bundle: LocaleBundle;
 }
 
-let currentLocale: Locale = "en";
+/** Language registry: locale code → label + string bundle. Add a language
+ *  by adding one entry here (missing keys fall back to English in t()). */
+const LOCALES: Record<Locale, LocaleEntry> = {
+  en: { label: "English", bundle: en },
+};
 
-export function setLocale(locale: Locale): void {
-  currentLocale = locale;
+/** Locales the UI can offer right now, in registry order. */
+export function availableLocales(): Array<{ code: Locale; label: string }> {
+  return Object.entries(LOCALES).map(([code, entry]) => ({ code, label: entry.label }));
+}
+
+/** Map a stored/requested locale to one that actually has a bundle:
+ *  exact match, then the base language ("en-US" → "en"), else English. */
+export function resolveLocale(locale?: string | null): Locale {
+  if (!locale) return DEFAULT_LOCALE;
+  if (LOCALES[locale]) return locale;
+  const base = locale.split(/[-_]/)[0]!.toLowerCase();
+  if (LOCALES[base]) return base;
+  return DEFAULT_LOCALE;
+}
+
+/** Register (or extend) a locale bundle at runtime, e.g. from a lazily
+ *  loaded language pack. */
+export function registerLocale(locale: Locale, bundle: LocaleBundle, label?: string): void {
+  const existing = LOCALES[locale];
+  LOCALES[locale] = {
+    label: label ?? existing?.label ?? locale,
+    bundle: { ...existing?.bundle, ...bundle },
+  };
+}
+
+let currentLocale: Locale = DEFAULT_LOCALE;
+
+/** Set the active locale; unknown codes resolve to English. Returns the
+ *  locale actually in effect. */
+export function setLocale(locale?: string | null): Locale {
+  currentLocale = resolveLocale(locale);
+  return currentLocale;
 }
 
 export function getLocale(): Locale {
@@ -401,8 +550,8 @@ export function getLocale(): Locale {
 }
 
 export function t(key: string, vars?: Record<string, string | number>): string {
-  const bundle = BUNDLES[currentLocale];
-  let s = bundle?.[key] ?? (BUNDLES.en[key] as string | undefined) ?? key;
+  const bundle = LOCALES[currentLocale]?.bundle;
+  let s = bundle?.[key] ?? LOCALES[DEFAULT_LOCALE]!.bundle[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
       s = s.replace(new RegExp(`\\{${k}\\}`, "g"), String(v));

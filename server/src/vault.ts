@@ -21,6 +21,27 @@ export function normalizeDomain(d: string): string {
   return d.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/\/.*$/, "").replace(/:\d+$/, "").replace(/^\*\./, "").replace(/\.$/, "");
 }
 
+/** Hostname of a target given as a full URL or a bare host[:port]. Returns ""
+ *  when no host can be determined (e.g. a templated URL whose host still
+ *  contains a `{{placeholder}}`), so callers fail closed with no secret. */
+export function hostOfTarget(target: string | null | undefined): string {
+  const t = (target ?? "").trim();
+  if (!t) return "";
+  // No scheme: a bare host[:port][/path]. (URL would misread the host as a
+  // scheme, e.g. "api.example.com:8080/path".)
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) {
+    return t.includes("{{") ? "" : normalizeDomain(t);
+  }
+  try {
+    const host = new URL(t).hostname.toLowerCase();
+    return host.includes("{{") || host.includes("}}") ? "" : host;
+  } catch {
+    // Bare host or host/path without a scheme.
+    if (t.includes("{{")) return "";
+    return normalizeDomain(t);
+  }
+}
+
 export function hostMatches(host: string, domains: string[]): boolean {
   const h = normalizeDomain(host);
   return domains.some((d) => {
@@ -50,22 +71,19 @@ export async function deleteSecret(id: string): Promise<void> {
   await getDb().delete(secretsTable).where(eq(secretsTable.id, id));
 }
 
+export async function deleteSecretByName(name: string): Promise<void> {
+  await getDb().delete(secretsTable).where(eq(secretsTable.name, name));
+}
+
 /** Decrypt a secret only if `targetHost` is on its allowlist. */
 export async function resolveSecret(name: string, targetHost: string): Promise<string | null> {
+  if (!name || !hostOfTarget(targetHost)) return null;
   const rows = await getDb().select().from(secretsTable).where(eq(secretsTable.name, name));
   if (rows.length === 0) return null;
   const r = rows[0]!;
   const domains = (r.allowedDomains as string[]) ?? [];
   if (!hostMatches(targetHost, domains)) return null;
   return decryptSecret(r.ciphertext, r.iv);
-}
-
-/** Server-internal lookup for provider/MCP keys referenced by name in
- *  settings. Not reachable from any tool. */
-export async function resolveSecretInternal(name: string): Promise<string> {
-  const rows = await getDb().select().from(secretsTable).where(eq(secretsTable.name, name));
-  if (rows.length === 0) return "";
-  return decryptSecret(rows[0]!.ciphertext, rows[0]!.iv);
 }
 
 /** Remove every occurrence of the given secret values from text that is

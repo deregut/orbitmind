@@ -5,7 +5,7 @@
   "buildCommand": "pnpm build",
   "outputDirectory": "web/dist",
   "functions": {
-    "api/index.mjs": { "maxDuration": 60 }
+    "api/index.mjs": { "maxDuration": 300 }
   },
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api" },

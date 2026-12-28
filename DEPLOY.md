@@ -8,7 +8,7 @@ repo is enough. All of them need the same variables:
 | `DATABASE_URL` | Neon connection string (pgvector is enabled by the migrations) |
 | `SESSION_SECRET` | `openssl rand -base64 32` |
 | `ENCRYPTION_KEY` | `openssl rand -hex 32` |
-| `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET` | Object storage. Needed on serverless platforms, which have no lasting disk. |
+| `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET` | Object storage (e.g. Neon). When set and the bucket passes the startup check (write, read back, delete a test object), every workspace file, version and upload is stored there and the disk is only a cache. Not set, or the check fails: files are kept in `WORKSPACE_ROOT` (`/workspace`), and the Files page says why. |
 | `SCHEDULER_TOKEN` | Only for Vercel (see below) |
 
 On Windows without openssl:
@@ -69,5 +69,24 @@ Import the repo; no settings to change. `/api/*` runs in
 ## Notes for all serverless platforms
 
 - Migrations run automatically on the first request.
-- Function time limits apply (Vercel 60 s as configured, Netlify 26 s for
-  normal functions). Long agent tasks are better on Docker.
+- Function time limits apply (Vercel up to 300 s as configured in
+  `vercel.json`, lower if your plan caps it; Netlify about 26 s for normal
+  functions and 30 s for scheduled ones). A chat turn or task that outlives
+  the limit is cut off by the platform: the conversation then ends with a
+  note, and replying "continue" picks up from there.
+- Runs that keep going after the browser disconnects, re-attaching to a run
+  from another tab, and cancelling a running task work in the Docker /
+  Node deployment, where one process owns the run. Long or unattended agent
+  tasks belong there.
+- A task still marked running whose heartbeat is older than
+  `STALE_TASK_MINUTES` (default 5, clamped to a minimum of 1; tasks
+  heartbeat every 30 s) is recorded
+  as interrupted.
+- Behind a reverse proxy (the usual Docker/VPS setup), set
+  `TRUST_PROXY=true` only if that proxy sets and strips client-supplied
+  `X-Forwarded-For` / `X-Real-IP` headers; the login throttle then buckets
+  by the real client IP. Directly exposed, leave it unset. **Warning:**
+  behind a proxy with `TRUST_PROXY` unset, all clients share one login
+  throttle bucket (the proxy's address), so a few failed logins from
+  anyone can lock everyone out until the window passes. See
+  `.env.example` for every optional variable.

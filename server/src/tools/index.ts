@@ -14,16 +14,18 @@ import { runQuickJS } from "./code";
 import { safeFetch, assertSafeUrl } from "../ssrf";
 import { resolveSecret, redactSecrets } from "../vault";
 import { getDb } from "../db/client";
-import { memories, skillsTable, files as filesTable, fileVersions, projects as projectsTable } from "../db/schema";
+import { memories, skillsTable, files as filesTable, fileVersions, projects as projectsTable, todos } from "../db/schema";
 import { and, eq, isNull } from "drizzle-orm";
 import { clientForId } from "../mcp/registry";
-import { searchKnowledge } from "../kb";
-import { saveMemory, searchMemories, reembedMemory, SCOPES, type Scope } from "../memory";
+import { searchKnowledge, effectiveKbConfig } from "../kb";
+import type { KBConfig } from "@orbitmind/shared";
+import { saveMemory, searchMemories, reembedMemory, memoryVisibleTo, SCOPES, type Scope } from "../memory";
 import { loadSettings } from "../llm/config";
+import { invalidateSkillsCache, isValidSkillName } from "../skills";
 import { effectiveRerank, rerankDocuments } from "../llm/rerank";
 import { embed } from "../providers/embedding";
 import { generateImage } from "../providers/image";
-import { resolveSecretInternal } from "../vault";
+import { runPythonOnServer, serverPythonAvailable, type PythonResult } from "./python";
 
 export interface ToolContext {
   /** Permission policy for tool gating. */
@@ -69,6 +71,7 @@ export async function recordFileVersion(relPath: string, opts: { deleted?: boole
   if (!existing) {
     await db.insert(filesTable).values({
       name: rel, source: "local", storageKey: rel, version: snap ? 2 : 1, size: 0, deleted: !!opts.deleted,
+      deletedAt: opts.deleted ? new Date() : null,
       projectId: files.currentProjectId(),
     }).onConflictDoNothing();
     if (!snap) return;
@@ -78,14 +81,37 @@ export async function recordFileVersion(relPath: string, opts: { deleted?: boole
   }
   if (snap) await db.insert(fileVersions).values({ fileId: existing.id, version, storageKey: snap.key, size: snap.size });
   await db.update(filesTable)
-    .set({ version: snap ? version + 1 : version, updatedAt: new Date(), deleted: !!opts.deleted })
+    .set({ version: snap ? version + 1 : version, updatedAt: new Date(), deleted: !!opts.deleted, deletedAt: opts.deleted ? new Date() : null })
     .where(eq(filesTable.id, existing.id));
 }
+
+/** Files in the current scope: the local cache plus, with object storage,
+ *  every file the index knows (they are fetched on first read). */
+export async function listWorkspace(recursive = true): Promise<Array<{ path: string; size: number }>> {
+  const inProject = !!files.currentProjectId();
+  const local = (await files.listFiles(files.workspaceRoot(), recursive))
+    .filter((f) => inProject || !f.path.startsWith("projects/"));
+  if (!files.mirrorEnabled()) return local;
+  const rows = await getDb().select({ name: filesTable.name, size: filesTable.size }).from(filesTable)
+    .where(and(eq(filesTable.source, "local"), eq(filesTable.deleted, false), sameProject()));
+  const seen = new Set(local.map((f) => f.path));
+  const all = [...local];
+  for (const r of rows) {
+    if (seen.has(r.name)) continue;
+    if (!recursive && r.name.includes("/")) continue;
+    // In the shared workspace, project folders belong to their projects.
+    if (!files.currentProjectId() && r.name.startsWith("projects/")) continue;
+    all.push({ path: r.name, size: r.size });
+  }
+  return all.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+files.setWorkspaceLister(() => listWorkspace(true));
 
 async function updateLocalFileSize(relPath: string, content: string): Promise<void> {
   const rel = files.toRel(await files.resolveInWorkspace(relPath));
   await getDb().update(filesTable)
-    .set({ size: Buffer.byteLength(content, "utf8"), deleted: false, updatedAt: new Date() })
+    .set({ size: Buffer.byteLength(content, "utf8"), deleted: false, deletedAt: null, updatedAt: new Date() })
     .where(and(eq(filesTable.name, rel), eq(filesTable.source, "local"), sameProject()));
 }
 
@@ -96,7 +122,7 @@ const handlers: Record<string, ToolHandler> = {
   web_fetch: async (input) => webFetch(str(input.url), num(input.max_chars, 8000, 500, 50_000)),
 
   file_list: async (input) => {
-    const list = await files.listFiles(files.workspaceRoot(), input.recursive !== false);
+    const list = await listWorkspace(input.recursive !== false);
     return list.map((f) => `${f.path}\t${f.size}`).join("\n") || "(empty)";
   },
   file_read: async (input) => files.readText(str(input.path)),
@@ -132,15 +158,18 @@ const handlers: Record<string, ToolHandler> = {
     const path = str(input.path);
     await recordFileVersion(path, { deleted: true });
     await files.deleteFile(path);
-    return `Deleted ${path} (previous version kept in history)`;
+    return `Deleted ${path} (moved to the trash; it can be restored from the Files page)`;
   },
 
   kb_search: async (input, ctx) => {
     const query = str(input.query).trim();
     if (!query) return "Empty query.";
     const settings = await loadSettings();
-    if (settings?.kb && settings.kb.enabled === false) return "The knowledge base is disabled in Settings.";
-    const hits = await searchKnowledge(query, ctx.projectId ?? null, num(input.top_k, 6, 1, 20), settings);
+    const projectKbConfig = await projectKbConfigFor(ctx.projectId);
+    if (!effectiveKbConfig(settings?.kb, projectKbConfig, 6).enabled) {
+      return "The knowledge base is disabled for this project or in Settings.";
+    }
+    const hits = await searchKnowledge(query, ctx.projectId ?? null, num(input.top_k, 6, 1, 20), settings, { projectKbConfig });
     if (hits.length === 0) return "No knowledge base matches.";
     return hits.map((r, i) => `${i + 1}. [${r.filename}] ${r.content.slice(0, 600)}`).join("\n");
   },
@@ -155,17 +184,24 @@ const handlers: Record<string, ToolHandler> = {
     const id = await saveMemory({ content: str(input.content), scope, projectId: ctx.projectId, conversationId: ctx.conversationId });
     return `Memory saved (${id}).`;
   },
-  memory_update: async (input) => {
+  memory_update: async (input, ctx) => {
     const id = str(input.id);
     const content = str(input.content).trim();
     if (!id || !content) return "memory_update requires id and content.";
+    // Same visibility rule as recall: a memory outside this project /
+    // conversation is reported as not found, never edited by id alone.
+    const [existing] = await getDb().select().from(memories).where(eq(memories.id, id));
+    if (!existing || !memoryVisibleTo(existing, ctx)) return `Memory not found: ${id}`;
     const rows = await getDb().update(memories).set({ content, updatedAt: new Date() }).where(eq(memories.id, id)).returning({ id: memories.id });
     if (!rows.length) return `Memory not found: ${id}`;
     await reembedMemory(id, content).catch(() => {});
     return "Memory updated.";
   },
-  memory_delete: async (input) => {
-    const rows = await getDb().delete(memories).where(eq(memories.id, str(input.id))).returning({ id: memories.id });
+  memory_delete: async (input, ctx) => {
+    const id = str(input.id);
+    const [existing] = await getDb().select().from(memories).where(eq(memories.id, id));
+    if (!existing || !memoryVisibleTo(existing, ctx)) return "Memory not found.";
+    const rows = await getDb().delete(memories).where(eq(memories.id, id)).returning({ id: memories.id });
     return rows.length ? "Memory deleted." : "Memory not found.";
   },
 
@@ -178,7 +214,7 @@ const handlers: Record<string, ToolHandler> = {
   },
   skill_write: async (input) => {
     const name = str(input.name).trim();
-    if (!/^[\w.-]{1,64}$/.test(name)) return "Skill name must be 1-64 chars of letters, digits, _ . -";
+    if (!isValidSkillName(name)) return "Skill name must be 1-64 chars of letters, digits, _ . -";
     const content = str(input.content);
     const description = str(input.description) || content.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").slice(0, 200) || name;
     const db = getDb();
@@ -190,6 +226,7 @@ const handlers: Record<string, ToolHandler> = {
         target: skillsTable.name,
         set: { data: { name, description: str(input.description) || prev.description || description, content, files: prev.files ?? [] }, updatedAt: new Date() },
       });
+    invalidateSkillsCache();
     return `Skill ${name} saved.`;
   },
 
@@ -201,10 +238,16 @@ const handlers: Record<string, ToolHandler> = {
       return [out.stdout, out.result].filter(Boolean).join("\n") || "(no output)";
     }
     if (lang === "python" || lang === "py") {
+      // Server-side Pyodide first (no browser needed); an open tab is the
+      // fallback when the server has no Pyodide.
+      if (serverPythonAvailable()) {
+        const r = await runPythonOnServer(str(input.code), timeoutSec, ctx.signal).catch((e) => ({ error: (e as Error).message }) as PythonResult);
+        return [r.stdout, r.result ? `=> ${r.result}` : "", r.error ? `Error: ${r.error}` : ""].filter(Boolean).join("\n") || "(no output)";
+      }
       if (!ctx.runClientCode) return "Python is unavailable in this run.";
       return ctx.runClientCode("python", str(input.code), timeoutSec);
     }
-    return "code_run supports language \"javascript\" (server sandbox) or \"python\" (browser Pyodide).";
+    return "code_run supports language \"javascript\" or \"python\" (both run in a sandbox on the server).";
   },
 
   http_request: async (input) => {
@@ -256,17 +299,36 @@ const handlers: Record<string, ToolHandler> = {
 
   subagent: async (input, ctx) => {
     if (!ctx.runSubagent) return "Subagent unavailable.";
-    return ctx.runSubagent(str(input.task), num(input.maxSteps, 5, 1, 8));
+    // Omitted → Settings default (agent.subagentMaxSteps).
+    const steps = input.maxSteps === undefined || input.maxSteps === null ? undefined : num(input.maxSteps, 20, 1, 200);
+    return ctx.runSubagent(str(input.task), steps);
   },
-  todo: async (input) => {
-    const items = Array.isArray(input.items) ? (input.items as Array<Record<string, unknown>>) : [];
-    // Accept common shapes models produce (content/text/title, status/done).
-    return items.map((i) => {
-      const text = str(i.content ?? i.text ?? i.title ?? i.task);
-      const done = i.status === "done" || i.status === "completed" || i.done === true;
-      const mark = done ? "x" : i.status === "in_progress" ? "~" : " ";
-      return `- [${mark}] ${text}`;
-    }).join("\n") || "(no items)";
+  todo: async (input, ctx) => {
+    const raw = Array.isArray(input.items) ? (input.items as Array<Record<string, unknown>>) : [];
+    // Accept common shapes models produce (content/text/title, status/done),
+    // and normalize to one stored shape.
+    const items = raw.map((i) => ({
+      content: str(i.content ?? i.text ?? i.title ?? i.task),
+      status: i.status === "done" || i.status === "completed" || i.done === true
+        ? "done"
+        : i.status === "in_progress" ? "in_progress" : "pending",
+    })).filter((i) => i.content.trim());
+    const rendered = items.map((i) =>
+      `- [${i.status === "done" ? "x" : i.status === "in_progress" ? "~" : " "}] ${i.content}`,
+    ).join("\n") || "(no items)";
+    if (!ctx.conversationId) {
+      return `${rendered}\n(not saved: no conversation in this run)`;
+    }
+    // Persist per conversation (upsert on the unique conversation_id) and
+    // return what was actually stored.
+    const [row] = await getDb().insert(todos)
+      .values({ conversationId: ctx.conversationId, items, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: todos.conversationId, set: { items, updatedAt: new Date() } })
+      .returning({ items: todos.items });
+    const stored = (row?.items as Array<{ content: string; status: string }> | undefined) ?? items;
+    return stored.map((i) =>
+      `- [${i.status === "done" ? "x" : i.status === "in_progress" ? "~" : " "}] ${i.content}`,
+    ).join("\n") || "(no items)";
   },
   ask_user: async (input, ctx) => {
     if (!ctx.askUser) return "ask_user is unavailable in this run; proceed with your best judgment and state your assumptions.";
@@ -340,9 +402,23 @@ export async function runTool(
   }
 }
 
+/** The project's own KB config (enabled/global/topK overrides), if any. */
+async function projectKbConfigFor(projectId?: string | null): Promise<Partial<KBConfig> | null> {
+  if (!projectId) return null;
+  const [p] = await getDb().select({ kbConfig: projectsTable.kbConfig }).from(projectsTable)
+    .where(eq(projectsTable.id, projectId));
+  return (p?.kbConfig as Partial<KBConfig> | null) ?? null;
+}
+
 async function projectFilesRoot(projectId: string): Promise<string | null> {
-  const [p] = await getDb().select({ filesRoot: projectsTable.filesRoot }).from(projectsTable).where(eq(projectsTable.id, projectId));
-  return p?.filesRoot ?? null;
+  const [p] = await getDb().select({ filesRoot: projectsTable.filesRoot, name: projectsTable.name }).from(projectsTable).where(eq(projectsTable.id, projectId));
+  if (!p) return null;
+  if (p.filesRoot?.trim()) return p.filesRoot;
+  // A project without a folder (created before folders were automatic, or
+  // restored from an old backup) gets one now instead of writing to the root.
+  const filesRoot = files.projectFolderFor(p.name, projectId);
+  await getDb().update(projectsTable).set({ filesRoot }).where(eq(projectsTable.id, projectId));
+  return filesRoot;
 }
 
 export { handlers };

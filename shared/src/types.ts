@@ -35,6 +35,65 @@ export interface ModelProviderConfig {
   enabled: boolean;
   /** Optional pricing in USD per 1M tokens, used for usage cost + spend caps. */
   pricing?: { input: number; output: number };
+  /** Default context window in tokens for this provider's models (empty = a
+   *  built-in guess from the model name, see contextWindowFor). */
+  contextWindow?: number;
+  /** Per-model context windows in tokens, by model id. Filled from the
+   *  provider's model list when it reports one, or typed by the owner; wins
+   *  over contextWindow. */
+  modelContext?: Record<string, number>;
+}
+
+/** Sampling / reasoning parameters. Any level (Settings, project, agent,
+ *  conversation) may set some of them; the most specific one wins per field.
+ *  A parameter a provider or model does not take is simply not sent. */
+export interface GenerationParams {
+  temperature?: number;
+  topP?: number;
+  /** o-series / GPT-5 / OpenAI-compatible reasoning models; Gemini thinking level. */
+  reasoningEffort?: "minimal" | "low" | "medium" | "high";
+  /** Extended thinking budget in tokens (Anthropic, Gemini 2.5). 0 = off. */
+  thinkingBudget?: number;
+}
+
+/** Context window for a model id, in tokens: the per-model value, else the
+ *  provider's default, else a best-effort guess from the model name. */
+export function contextWindowFor(model: string, configured?: number, perModel?: Record<string, number>): number {
+  const own = perModel?.[model];
+  if (own && own > 0) return own;
+  if (configured && configured > 0) return configured;
+  return guessContextWindow(model);
+}
+
+/** Best-effort context window from a model id alone, in tokens. */
+export function guessContextWindow(model: string): number {
+  const m = model.toLowerCase().replace(/^.*\//, "");
+  const table: Array<[RegExp, number]> = [
+    [/grok-4-(fast|1-fast)|grok-4\.1-fast/, 2_000_000],
+    [/llama-?4-scout/, 10_000_000],
+    [/llama-?4-maverick/, 1_048_576],
+    [/gemini-(1\.5|2|3)/, 1_048_576],
+    [/gpt-4\.1/, 1_047_576],
+    [/qwen.*(long|turbo-latest|plus-latest|flash)|qwen3-coder-plus|qwen-plus-2025/, 1_000_000],
+    [/minimax-(m1|text-01)/, 1_000_000],
+    [/gpt-5/, 400_000],
+    [/qwen3-max|qwen3-coder|qwen3-(next|vl|235b-a22b-(instruct|thinking)-2507)/, 262_144],
+    [/grok-4|grok-code/, 256_000],
+    [/kimi-k2|moonshot.*256k/, 256_000],
+    [/minimax-m2/, 204_800],
+    [/glm-4\.[5-9]v?|glm-5/, 200_000],
+    [/claude/, 200_000],
+    [/^o\d/, 200_000],
+    [/gpt-4o|gpt-4-turbo/, 128_000],
+    [/qwen/, 131_072],
+    [/deepseek/, 128_000],
+    [/glm-4-plus/, 128_000],
+    [/llama-?3\.[1-3]|llama-?4/, 128_000],
+    [/mistral-large|mixtral|codestral/, 128_000],
+    [/gpt-3\.5/, 16_385],
+  ];
+  for (const [re, n] of table) if (re.test(m)) return n;
+  return 128_000;
 }
 
 // ---------- Auth ----------
@@ -106,6 +165,8 @@ export interface Project {
   defaultPermissionMode?: PermissionMode; // legacy
   permission?: PermissionPolicy;
   filesRoot?: string;
+  /** Per-project knowledge-base override: when set, its enabled/global/topK
+   *  win over the global Settings kb values for chats in this project. */
   kbConfig?: KBConfig;
   createdAt: number;
 }
@@ -135,7 +196,9 @@ export interface FileVersionInfo {
 // ---------- Knowledge base ----------
 export interface KBConfig {
   enabled: boolean;
-  global: boolean; // global vs project-scoped
+  /** Include global (project-less) documents in search. false = inside a
+   *  project, only that project's own documents are searched. */
+  global: boolean;
   topK: number;
   useReranker?: boolean;
   rerankerProvider?: "jina" | "cohere" | "voyage";
@@ -389,6 +452,51 @@ export interface ImageConfig {
   custom?: CustomHttpConfig;
 }
 
+// ---------- Agent loop limits ----------
+export interface AgentLimits {
+  /** Steps (model calls) per chat turn. */
+  maxSteps?: number;
+  /** Steps per console/scheduled/A2A task run. */
+  taskMaxSteps?: number;
+  /** Default steps for a subagent. */
+  subagentMaxSteps?: number;
+  /** Output token limit per model call. */
+  maxOutputTokens?: number;
+  /** Rough context budget in characters; older tool output is trimmed past it. */
+  contextChars?: number;
+  /** Messages of earlier history loaded per turn (the rest is summarized). */
+  historyMessages?: number;
+  /** Retries for rate limits / 5xx / network errors per model call. */
+  llmRetries?: number;
+  /** Keep a chat run going when the browser tab disconnects. */
+  continueOnDisconnect?: boolean;
+  /** Compact (summarize) the transcript once it reaches this share of the
+   *  model's context window. 0.5–0.98. */
+  compactAt?: number;
+  /** Default sampling / reasoning parameters. */
+  generation?: GenerationParams;
+  /** Standing rules added to every agent's system prompt. */
+  rules?: string;
+}
+
+export const AGENT_DEFAULTS: Required<AgentLimits> = {
+  maxSteps: 50,
+  taskMaxSteps: 100,
+  subagentMaxSteps: 20,
+  maxOutputTokens: 8192,
+  /** 0 = derived from the model's context window. */
+  contextChars: 0,
+  historyMessages: 200,
+  llmRetries: 3,
+  continueOnDisconnect: true,
+  compactAt: 0.9,
+  generation: {},
+  rules: "",
+};
+
+/** Upper bound for any step budget. */
+export const MAX_STEPS_CAP = 1000;
+
 // ---------- Settings ----------
 export interface Settings {
   /** Server-only: never returned by the API. */
@@ -398,8 +506,19 @@ export interface Settings {
   permissionMode?: PermissionMode; // legacy
   permission?: PermissionPolicy;
   kb: KBConfig;
-  memory: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean };
+  memory: {
+    enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean;
+    /** Where auto-extracted facts go: "auto" = the project when the chat is
+     *  in one, else global. */
+    extractScope?: "auto" | "global" | "project";
+  };
   spendCap: SpendCap;
+  /** Agent loop limits; every field optional, see AGENT_DEFAULTS. */
+  agent?: AgentLimits;
+  /** Deleted files wait in the trash this many days (0 = delete at once). */
+  files?: { trashDays?: number };
+  /** UI language code (e.g. "en"). Resolved against the i18n registry at
+   *  startup; unknown codes fall back to English. Only "en" ships today. */
   locale: string;
   search?: SearchConfig;
   embedding?: EmbeddingConfig;

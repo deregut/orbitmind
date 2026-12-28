@@ -40,3 +40,31 @@ describe("chat tree", () => {
     expect(md).toContain("Tool call: `todo`");
   });
 });
+
+import { splitBlocks, turnUsage } from "../src/lib/chat-tree";
+
+describe("streaming blocks", () => {
+  it("splits at blank lines but never inside a code fence", () => {
+    const md = "# Title\n\npara one\nline two\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\nlast";
+    expect(splitBlocks(md)).toEqual(["# Title", "para one\nline two", "```js\nconst a = 1;\n\nconst b = 2;\n```", "last"]);
+  });
+  it("keeps an unfinished fence in the last block", () => {
+    const parts = splitBlocks("intro\n\n```py\nprint(1)\n\nprint(2)");
+    expect(parts).toEqual(["intro", "```py\nprint(1)\n\nprint(2)"]);
+  });
+  it("joined blocks render the same text", () => {
+    const md = "a\n\nb\n\n\nc";
+    expect(splitBlocks(md).join("\n\n").replace(/\n{3,}/g, "\n\n")).toBe("a\n\nb\n\nc");
+  });
+});
+
+describe("turn usage", () => {
+  it("sums steps and reads the context fill from the last step", () => {
+    const u = turnUsage([
+      { id: "1", parentId: null, role: "assistant", content: "", createdAt: "", usage: { inputTokens: 100, outputTokens: 10, cost: 0.01, contextTokens: 100, contextWindow: 1000 } },
+      { id: "2", parentId: "1", role: "tool", content: "", createdAt: "" },
+      { id: "3", parentId: "2", role: "assistant", content: "x", createdAt: "", usage: { inputTokens: 200, outputTokens: 20, cost: 0.02, contextTokens: 200, contextWindow: 1000 } },
+    ]);
+    expect(u).toMatchObject({ steps: 2, input: 300, output: 30, contextTokens: 200, contextWindow: 1000 });
+  });
+});

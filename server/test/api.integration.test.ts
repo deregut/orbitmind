@@ -226,4 +226,156 @@ describe.skipIf(!hasDb)("HTTP API (auth, permissions, approvals, schedules, back
     const msgs = await (await call(`/api/conversations/${conv.id}/messages`)).json();
     expect(msgs.map((m: { role: string }) => m.role)).toEqual(["user", "assistant"]);
   });
+
+  it("a chat run survives the client leaving, can be re-attached and stopped", async () => {
+    const { registerAdapter } = await import("../src/llm");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    registerAdapter("mock-slow", () => ({
+      id: "mock-slow",
+      async chat(p, emit) {
+        emit({ type: "text", text: "working" });
+        await Promise.race([gate, new Promise((_, rej) => p.signal?.addEventListener("abort", () => rej(Object.assign(new Error("a"), { name: "AbortError" }))))]);
+        emit({ type: "done" } as never);
+      },
+    }));
+    const conv = await (await call("/api/conversations", { method: "POST", json: { title: "bg", model: "mock-slow:m" } })).json();
+    const ac = new AbortController();
+    const res = await call("/api/chat/stream", { method: "POST", json: { conversationId: conv.id, prompt: "hi" }, signal: ac.signal });
+    expect(res.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 50));
+    ac.abort(); // the tab goes away
+    await res.body?.cancel().catch(() => {});
+    await new Promise((r) => setTimeout(r, 50));
+    const active = await (await call("/api/chat/active")).json();
+    expect(active.some((a: { conversationId: string }) => a.conversationId === conv.id)).toBe(true);
+    // A second turn on the same conversation is refused while it runs.
+    expect((await call("/api/chat/stream", { method: "POST", json: { conversationId: conv.id, prompt: "again" } })).status).toBe(409);
+    // Re-attach: gets the step in progress, then follows to the end.
+    const again = call(`/api/chat/stream/${conv.id}`);
+    await new Promise((r) => setTimeout(r, 50));
+    release();
+    const events = (await (await again).text()).split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+    expect(events[0].type).toBe("attached");
+    expect(events.some((e) => e.type === "text" && e.delta === "working")).toBe(true);
+    expect(events.at(-1).type).toBe("done");
+    // Nothing running now.
+    const idle = (await (await call(`/api/chat/stream/${conv.id}`)).text());
+    expect(idle).toContain("idle");
+  });
+
+  it("stop aborts a run on the server", async () => {
+    const { registerAdapter } = await import("../src/llm");
+    registerAdapter("mock-hang", () => ({
+      id: "mock-hang",
+      async chat(p) {
+        await new Promise((_, rej) => p.signal?.addEventListener("abort", () => rej(Object.assign(new Error("a"), { name: "AbortError" }))));
+      },
+    }));
+    const conv = await (await call("/api/conversations", { method: "POST", json: { title: "stop", model: "mock-hang:m" } })).json();
+    const res = call("/api/chat/stream", { method: "POST", json: { conversationId: conv.id, prompt: "hi" } });
+    await new Promise((r) => setTimeout(r, 50));
+    expect((await (await call(`/api/chat/stop/${conv.id}`, { method: "POST", json: {} })).json()).ok).toBe(true);
+    const text = await (await res).text();
+    expect(text).toContain("aborted");
+    const msgs = await (await call(`/api/conversations/${conv.id}/messages`)).json();
+    expect(msgs.at(-1).content).toContain("Stopped");
+  });
+
+  it("projects inherit the global mode by default, and picking a mode replaces a stored policy", async () => {
+    const { policyFor } = await import("../src/agent");
+    const { isUnattended } = await import("@orbitmind/shared");
+    const project = await (await call("/api/projects", { method: "POST", json: { name: "inherits" } })).json();
+    expect(project.defaultPermissionMode).toBe("inherit");
+    // A rule policy saved through the API, then the picker sets a mode.
+    expect((await call("/api/settings", { method: "PUT", json: { permission: { default: "deny", rules: [] } } })).status).toBe(200);
+    expect((await call("/api/settings", { method: "PUT", json: { permissionMode: "root" } })).status).toBe(200);
+    const { loadSettings } = await import("../src/llm/config");
+    const s = await loadSettings();
+    expect(s?.permission).toBeUndefined();
+    const policy = policyFor({ mode: "inherit" }, null, { permission: project.permission, mode: project.defaultPermissionMode }, { permission: s?.permission, mode: s?.permissionMode });
+    expect(isUnattended(policy)).toBe(true);
+    // Agents accept a mode and a step budget.
+    const agent = await (await call("/api/agents", { method: "POST", json: { name: "a", permissionMode: "root", maxSteps: 200 } })).json();
+    expect(agent.permissionMode).toBe("root");
+    expect(agent.maxSteps).toBe(200);
+    expect((await call("/api/settings", { method: "PUT", json: { permissionMode: "ask", agent: { maxSteps: 80 } } })).status).toBe(200);
+    expect((await loadSettings())?.agent?.maxSteps).toBe(80);
+  });
+
+  it("coordinates runs across server instances through the database", async () => {
+    const { runRaw } = await import("../src/db/client");
+    const conv = await (await call("/api/conversations", { method: "POST", json: { title: "multi", model: "mock-sse:m" } })).json();
+    // Another instance owns a live run on this conversation.
+    await runRaw(`INSERT INTO agent_runs (conversation_id, instance_id) VALUES ($1, 'other-instance')`, [conv.id]);
+    expect((await call("/api/chat/stream", { method: "POST", json: { conversationId: conv.id, prompt: "hi" } })).status).toBe(409);
+    const active = await (await call("/api/chat/active")).json();
+    expect(active.find((a: { conversationId: string }) => a.conversationId === conv.id)?.local).toBe(false);
+    // Stop is handed to the owner through the table.
+    expect((await (await call(`/api/chat/stop/${conv.id}`, { method: "POST", json: {} })).json()).ok).toBe(true);
+    const [row] = (await runRaw(`SELECT stop_requested FROM agent_runs WHERE conversation_id = $1`, [conv.id])) as Array<{ stop_requested: boolean }>;
+    expect(row!.stop_requested).toBe(true);
+    // Attaching from this instance follows the remote run until it ends.
+    const follow = call(`/api/chat/stream/${conv.id}`);
+    await new Promise((r) => setTimeout(r, 300));
+    await runRaw(`DELETE FROM agent_runs WHERE conversation_id = $1`, [conv.id]);
+    const events = (await (await follow).text()).split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+    expect(events[0]).toMatchObject({ type: "attached", remote: true });
+    expect(events.at(-1).type).toBe("remote_end");
+    // A dead instance's claim (no heartbeat) is taken over.
+    await runRaw(`INSERT INTO agent_runs (conversation_id, instance_id, heartbeat_at) VALUES ($1, 'dead', now() - interval '5 minutes')`, [conv.id]);
+    const res = await call("/api/chat/stream", { method: "POST", json: { conversationId: conv.id, prompt: "hi" } });
+    expect(res.status).toBe(200);
+    await res.text();
+  }, 20_000);
+
+  it("hides subagent conversations from the chat list", async () => {
+    const { getDb } = await import("../src/db/client");
+    const schema = await import("../src/db/schema");
+    await getDb().insert(schema.conversations).values({ title: "Subagent: look something up", model: "" });
+    const list = await (await call("/api/conversations")).json();
+    expect(list.some((c: { title: string }) => c.title.startsWith("Subagent: "))).toBe(false);
+  });
+
+  it("gives every project its own folder, and lists files per project", async () => {
+    const fs = await import("node:fs/promises");
+    const project = await (await call("/api/projects", { method: "POST", json: { name: "Acme Site", filesRoot: "" } })).json();
+    expect(project.filesRoot).toMatch(/^projects\/acme-site-[0-9a-f]{8}$/);
+    await fs.stat(path.join(process.env.WORKSPACE_ROOT!, project.filesRoot)); // created
+    const cjk = await (await call("/api/projects", { method: "POST", json: { name: "我的專案" } })).json();
+    expect(cjk.filesRoot).toMatch(/^projects\/[0-9a-f]{8}$/);
+    // A file the agent writes in a project chat goes into that folder.
+    const conv = await (await call("/api/conversations", { method: "POST", json: { title: "f", projectId: project.id, permissionMode: "root" } })).json();
+    const w = await (await call("/api/chat/run", { method: "POST", json: { conversationId: conv.id, tool: "file_write", input: { path: "notes.md", content: "hi" } } })).json();
+    expect(w.ok).toBe(true);
+    expect(await fs.readFile(path.join(process.env.WORKSPACE_ROOT!, project.filesRoot, "notes.md"), "utf8")).toBe("hi");
+    const listed = await (await call(`/api/files?projectId=${project.id}`)).json();
+    expect(listed.map((f: { name: string }) => f.name)).toContain("notes.md");
+    const other = await (await call(`/api/files?projectId=${cjk.id}`)).json();
+    expect(other.length).toBe(0);
+    // Older projects without a folder are given one.
+    const { runRaw } = await import("../src/db/client");
+    const [old] = (await runRaw(`INSERT INTO projects (name, default_model) VALUES ('Legacy One', '') RETURNING id`)) as Array<{ id: string }>;
+    await runRaw(`DELETE FROM _orbitmind_migrations WHERE id = '0016_project_folders'`);
+    const { runMigrations } = await import("../src/db/migrate");
+    await runMigrations();
+    const fixed = await (await call(`/api/projects/${old!.id}`)).json();
+    expect(fixed.filesRoot).toMatch(/^projects\/legacy-one-[0-9a-f]{8}$/);
+  });
+
+  it("returns only new messages with ?since, and a light conversation list", async () => {
+    const conv = await (await call("/api/conversations", { method: "POST", json: { title: "since" } })).json();
+    const a = await (await call(`/api/conversations/${conv.id}/messages`, { method: "POST", json: { role: "user", content: "first" } })).json();
+    await new Promise((r) => setTimeout(r, 20));
+    const b = await (await call(`/api/conversations/${conv.id}/messages`, { method: "POST", json: { role: "assistant", content: "second", parentId: a.id } })).json();
+    const all = await (await call(`/api/conversations/${conv.id}/messages`)).json();
+    expect(all.length).toBe(2);
+    const newer = await (await call(`/api/conversations/${conv.id}/messages?since=${encodeURIComponent(b.createdAt)}`)).json();
+    expect(newer.map((m: { id: string }) => m.id)).toEqual([b.id]);
+    expect((await call(`/api/conversations/${conv.id}/messages?since=nope`)).status).toBe(400);
+    const list = await (await call("/api/conversations")).json();
+    const row = list.find((c: { id: string }) => c.id === conv.id);
+    expect(row.title).toBe("since");
+    expect(row).not.toHaveProperty("summary");
+  });
 });

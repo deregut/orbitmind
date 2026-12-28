@@ -1,5 +1,6 @@
 import type { RerankConfig, Settings } from "@orbitmind/shared";
-import { callCustom, keyFor, providerFetch, trimSlash, apiUrl } from "../providers/http";
+import { callCustom, keyFor, providerFetch, trimSlash, apiUrl, estimateInputTokens, recordProviderUsage } from "../providers/http";
+import { assertWithinSpendCap } from "../usage";
 
 /**
  * Rerank providers:
@@ -55,9 +56,18 @@ export async function rerankDocuments(p: RerankInput): Promise<RerankResult[]> {
   const cfg = p.config;
   const docs = p.documents;
   if (!cfg || cfg.strategy === "none" || docs.length === 0) return docs.map((_, i) => ({ index: i, score: 0 }));
-  const key = p.apiKey ?? (await keyFor(cfg.keyRef));
+  await assertWithinSpendCap();
+  // Effective target host the key may be sent to (custom: its templated URL,
+  // resolved inside callCustom). An explicitly passed apiKey is the caller's
+  // own credential, not a vault secret, so it is used as-is.
+  const crossBase = cfg.baseUrl ?? (cfg.model && /^https?:/.test(cfg.model) ? cfg.model : "");
+  const target = cfg.strategy === "custom" ? cfg.custom?.url ?? ""
+    : cfg.strategy === "cross-encoder" ? crossBase
+    : cfg.baseUrl ? trimSlash(cfg.baseUrl) : DEFAULT_BASE[cfg.strategy] ?? "";
+  const key = p.apiKey ?? (cfg.strategy === "custom" ? "" : await keyFor(cfg.keyRef, target));
 
   let results: RerankResult[];
+  let reportedTokens: number | undefined;
   switch (cfg.strategy) {
     case "jina":
     case "cohere":
@@ -70,7 +80,8 @@ export async function rerankDocuments(p: RerankInput): Promise<RerankResult[]> {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
         body: JSON.stringify(body),
-      })) as { results?: Array<{ index: number; relevance_score: number }>; data?: Array<{ index: number; relevance_score: number }> };
+      })) as { results?: Array<{ index: number; relevance_score: number }>; data?: Array<{ index: number; relevance_score: number }>; usage?: { total_tokens?: number } };
+      reportedTokens = json.usage?.total_tokens;
       results = (json.results ?? json.data ?? []).map((r) => ({ index: r.index, score: r.relevance_score }));
       break;
     }
@@ -90,7 +101,7 @@ export async function rerankDocuments(p: RerankInput): Promise<RerankResult[]> {
     case "custom": {
       if (!cfg.custom) throw new Error("Custom rerank provider is not configured");
       const f = { index: "index", score: "score", ...(cfg.custom.fields ?? {}) };
-      const items = await callCustom("Custom rerank", cfg.custom, { query: p.query, documents: docs, model: cfg.model ?? "", key, top_k: docs.length });
+      const items = await callCustom("Custom rerank", cfg.custom, { query: p.query, documents: docs, model: cfg.model ?? "", top_k: docs.length }, cfg.keyRef, p.apiKey);
       if (!Array.isArray(items)) throw new Error("Custom rerank: resultPath did not point to an array");
       results = items.map((r) => ({ index: Number((r as Record<string, unknown>)[f.index]), score: Number((r as Record<string, unknown>)[f.score]) }));
       break;
@@ -98,6 +109,10 @@ export async function rerankDocuments(p: RerankInput): Promise<RerankResult[]> {
     default:
       return docs.map((_, i) => ({ index: i, score: 0 }));
   }
+  // Provider-reported tokens when present; else a chars/4 estimate over the
+  // query + documents so the call still shows up in usage.
+  await recordProviderUsage("rerank", cfg.strategy, cfg.model ?? "",
+    reportedTokens && reportedTokens > 0 ? reportedTokens : estimateInputTokens([p.query, ...docs]));
   return results
     .filter((r) => Number.isInteger(r.index) && r.index >= 0 && r.index < docs.length && Number.isFinite(r.score))
     .sort((a, b) => b.score - a.score);

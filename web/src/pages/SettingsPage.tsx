@@ -1,10 +1,14 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "../lib/client";
-import { t } from "../lib/i18n";
+import { parsePrice } from "../lib/pricing";
+import { t, applyLocale, availableLocales, resolveLocale } from "../lib/i18n";
 import { Button } from "../components/ui/button";
 import { Card, CardHeader } from "../components/ui/card";
 import { Input, Textarea } from "../components/ui/input";
 import { Select } from "../components/ui/select";
+import { PermissionSelect } from "../components/PermissionSelect";
+import { GenerationFields } from "../components/GenerationFields";
+import { AGENT_DEFAULTS, guessContextWindow, type AgentLimits } from "@orbitmind/shared";
 
 interface ProviderConfig {
   id: string;
@@ -16,6 +20,12 @@ interface ProviderConfig {
   hasKey?: boolean;
   /** New key typed in the form; sent once, never returned. */
   apiKey?: string;
+  /** USD per 1M tokens; absent (or both 0) = unpriced. */
+  pricing?: { input: number; output: number };
+  /** Default context window for this provider's models (tokens). */
+  contextWindow?: number;
+  /** Context window per model id (tokens); wins over contextWindow. */
+  modelContext?: Record<string, number>;
   enabled: boolean;
   [k: string]: unknown;
 }
@@ -34,8 +44,10 @@ interface Settings {
   defaultModel: string;
   permissionMode?: string;
   kb?: { enabled: boolean; global: boolean; topK: number; chunkSize?: number; chunkOverlap?: number };
-  memory?: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean };
+  memory?: { enabled: boolean; topK: number; autoExtract: boolean; autoSummarize: boolean; extractScope?: "auto" | "global" | "project" };
   spendCap?: { daily: number; monthly: number; warningPct?: number };
+  agent?: AgentLimits;
+  files?: { trashDays?: number };
   locale?: string;
   search?: ServiceCfg;
   embedding?: ServiceCfg;
@@ -110,13 +122,30 @@ export function SettingsPage() {
     setStatus("");
     try {
       await api.put("/api/settings", {
-        models: s.models.map((p) => ({ ...p, baseUrl: p.baseUrl || undefined, keyRef: p.keyRef || undefined, apiKey: p.apiKey || undefined, models: modelsOf(p) })),
+        models: s.models.map((p) => ({
+          ...p,
+          baseUrl: p.baseUrl || undefined,
+          keyRef: p.keyRef || undefined,
+          apiKey: p.apiKey || undefined,
+          // Both rates 0/empty means unpriced: store no pricing at all.
+          pricing: p.pricing && (parsePrice(p.pricing.input) > 0 || parsePrice(p.pricing.output) > 0)
+            ? { input: parsePrice(p.pricing.input), output: parsePrice(p.pricing.output) }
+            : undefined,
+          models: modelsOf(p),
+        })),
         defaultModel: s.defaultModel,
         permissionMode: s.permissionMode ?? "ask",
         kb: s.kb,
         memory: s.memory,
         spendCap: s.spendCap,
-        locale: s.locale ?? "en",
+        agent: s.agent ?? {},
+        files: s.files,
+        // Preserve the stored locale verbatim: the selector displays the
+        // resolved fallback for an unknown/unshipped code, but saving
+        // must not rewrite it to that fallback (the stored value is the
+        // only record of the owner's choice until its bundle ships).
+        // Only an explicit selector change replaces it.
+        locale: s.locale,
         search: clean(s.search),
         embedding: clean(s.embedding),
         rerank: clean(s.rerank),
@@ -172,12 +201,60 @@ export function SettingsPage() {
         <CardHeader>{t("settings.general")}</CardHeader>
         <div className="grid md:grid-cols-2 gap-3">
           <Field label={t("settings.permissions")}>
-            <Select className="w-full" value={s.permissionMode ?? "ask"} onChange={(e) => up({ permissionMode: e.target.value })}>
-              <option value="ask">{t("settings.permAsk")}</option>
-              <option value="auto">{t("settings.permAuto")}</option>
-              <option value="deny">{t("settings.permDeny")}</option>
+            <PermissionSelect inherit={false} value={s.permissionMode ?? "ask"}
+              onChange={(v) => { if (v !== "root" || window.confirm(t("perm.rootConfirm"))) up({ permissionMode: v }); }} />
+          </Field>
+          <Field label={t("settings.language")}>
+            <Select className="w-full" value={resolveLocale(s.locale)}
+              onChange={(e) => { up({ locale: e.target.value }); applyLocale(e.target.value); }}>
+              {availableLocales().map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
             </Select>
           </Field>
+        </div>
+        <p className="mt-2 text-xs text-slate-500">{t("settings.languageHint")}</p>
+      </Card>
+
+      <Card>
+        <CardHeader>{t("settings.agentLimits")}</CardHeader>
+        <div className="grid md:grid-cols-3 gap-3">
+          {([
+            ["maxSteps", 1, 1000], ["taskMaxSteps", 1, 1000], ["subagentMaxSteps", 1, 200],
+            ["maxOutputTokens", 256, 200000], ["contextChars", 0, 8000000], ["historyMessages", 10, 2000],
+            ["llmRetries", 0, 10],
+          ] as const).map(([k, min, max]) => (
+            <Field key={k} label={t(`settings.${k}`)}>
+              <Input type="number" min={min} max={max} placeholder={k === "contextChars" ? t("settings.contextCharsAuto") : String(AGENT_DEFAULTS[k])}
+                value={s.agent?.[k] ?? ""}
+                onChange={(e) => {
+                  const n = e.target.value === "" ? undefined : Math.max(min, Math.min(max, Math.floor(Number(e.target.value))));
+                  up({ agent: { ...(s.agent ?? {}), [k]: Number.isFinite(n) ? n : undefined } });
+                }} />
+            </Field>
+          ))}
+          <Field label={t("settings.compactAt")}>
+            <Input type="number" min={50} max={98} placeholder={String(Math.round(AGENT_DEFAULTS.compactAt * 100))}
+              value={s.agent?.compactAt !== undefined ? Math.round(s.agent.compactAt * 100) : ""}
+              onChange={(e) => {
+                const n = e.target.value === "" ? undefined : Math.max(50, Math.min(98, Number(e.target.value))) / 100;
+                up({ agent: { ...(s.agent ?? {}), compactAt: Number.isFinite(n) ? n : undefined } });
+              }} />
+          </Field>
+          <label className="flex items-center gap-2 text-sm md:col-span-3">
+            <input type="checkbox" checked={s.agent?.continueOnDisconnect ?? AGENT_DEFAULTS.continueOnDisconnect}
+              onChange={(e) => up({ agent: { ...(s.agent ?? {}), continueOnDisconnect: e.target.checked } })} />
+            {t("settings.continueOnDisconnect")}
+          </label>
+        </div>
+        <p className="mt-2 text-xs text-slate-500">{t("settings.agentLimitsHint")}</p>
+        <div className="mt-4 space-y-2">
+          <div className="text-sm text-slate-300">{t("settings.rules")}</div>
+          <Textarea rows={4} placeholder={t("settings.rulesPh")} value={s.agent?.rules ?? ""}
+            onChange={(e) => up({ agent: { ...(s.agent ?? {}), rules: e.target.value } })} />
+        </div>
+        <div className="mt-4 space-y-2">
+          <div className="text-sm text-slate-300">{t("gen.title")}</div>
+          <GenerationFields value={s.agent?.generation} inheritHint={t("gen.providerDefault")}
+            onChange={(generation) => up({ agent: { ...(s.agent ?? {}), generation } })} />
         </div>
       </Card>
 
@@ -198,7 +275,24 @@ export function SettingsPage() {
                 </Field>
 
               </div>
-              <ModelPicker provider={p} enabled={modelsOf(p)} onChange={(models) => setModel(i, { models, defaultModel: undefined })} />
+              <ModelPicker provider={p} enabled={modelsOf(p)} onChange={(models) => setModel(i, { models, defaultModel: undefined })}
+                onContexts={(found) => setModel(i, { modelContext: { ...found, ...(p.modelContext ?? {}) } })} />
+              <ModelContextFields provider={p} models={modelsOf(p)} onChange={(modelContext) => setModel(i, { modelContext })} />
+              <div className="grid md:grid-cols-3 gap-2">
+                <Field label={t("settings.contextWindow")}>
+                  <Input type="number" min={1024} placeholder={t("settings.contextWindowPh")} value={(p.contextWindow as number | undefined) ?? ""}
+                    onChange={(e) => setModel(i, { contextWindow: e.target.value === "" ? undefined : Math.max(1024, Math.floor(Number(e.target.value)) || 1024) })} />
+                </Field>
+                <Field label={t("settings.priceIn")}>
+                  <Input type="number" min={0} step="any" placeholder="0" value={p.pricing?.input ?? ""}
+                    onChange={(e) => setModel(i, { pricing: { input: parsePrice(e.target.value), output: p.pricing?.output ?? 0 } })} />
+                </Field>
+                <Field label={t("settings.priceOut")}>
+                  <Input type="number" min={0} step="any" placeholder="0" value={p.pricing?.output ?? ""}
+                    onChange={(e) => setModel(i, { pricing: { input: p.pricing?.input ?? 0, output: parsePrice(e.target.value) } })} />
+                </Field>
+              </div>
+              <p className="text-xs text-slate-500">{t("settings.pricingHint")}</p>
               <div className="flex items-center gap-3">
                 <label className="flex items-center gap-1 text-xs text-slate-400">
                   <input type="checkbox" checked={p.enabled} onChange={(e) => setModel(i, { enabled: e.target.checked })} /> {t("settings.enabled")}
@@ -246,10 +340,12 @@ export function SettingsPage() {
         <CardHeader>{t("settings.kb")}</CardHeader>
         <div className="grid md:grid-cols-4 gap-3 items-end">
           <Check label={t("settings.enabled")} checked={s.kb!.enabled} onChange={(v) => up({ kb: { ...s.kb!, enabled: v } })} />
+          <Check label={t("settings.kbGlobal")} checked={s.kb!.global} onChange={(v) => up({ kb: { ...s.kb!, global: v } })} />
           <Field label="Top K"><Input type="number" min={1} max={50} value={s.kb!.topK} onChange={(e) => up({ kb: { ...s.kb!, topK: Number(e.target.value) || 6 } })} /></Field>
           <Field label={t("settings.chunkSize")}><Input type="number" min={100} max={8000} value={s.kb!.chunkSize ?? 800} onChange={(e) => up({ kb: { ...s.kb!, chunkSize: Number(e.target.value) || 800 } })} /></Field>
           <Field label={t("settings.chunkOverlap")}><Input type="number" min={0} max={2000} value={s.kb!.chunkOverlap ?? 120} onChange={(e) => up({ kb: { ...s.kb!, chunkOverlap: Number(e.target.value) || 0 } })} /></Field>
         </div>
+        <p className="mt-2 text-xs text-slate-500">{t("settings.kbGlobalHint")}</p>
       </Card>
 
       <Card>
@@ -259,6 +355,21 @@ export function SettingsPage() {
           <Field label="Top K"><Input type="number" min={1} max={50} value={s.memory!.topK} onChange={(e) => up({ memory: { ...s.memory!, topK: Number(e.target.value) || 6 } })} /></Field>
           <Check label={t("settings.autoExtract")} checked={s.memory!.autoExtract} onChange={(v) => up({ memory: { ...s.memory!, autoExtract: v } })} />
           <Check label={t("settings.autoSummarize")} checked={s.memory!.autoSummarize} onChange={(v) => up({ memory: { ...s.memory!, autoSummarize: v } })} />
+          <Field label={t("settings.extractScope")}>
+            <Select className="w-full" value={s.memory!.extractScope ?? "auto"} onChange={(e) => up({ memory: { ...s.memory!, extractScope: e.target.value as "auto" | "global" | "project" } })}>
+              {(["auto", "global", "project"] as const).map((x) => <option key={x} value={x}>{t(`settings.extractScope.${x}`)}</option>)}
+            </Select>
+          </Field>
+        </div>
+      </Card>
+
+      <Card>
+        <CardHeader>{t("settings.files")}</CardHeader>
+        <div className="grid md:grid-cols-3 gap-3">
+          <Field label={t("settings.trashDays")}>
+            <Input type="number" min={0} max={365} value={s.files?.trashDays ?? 7}
+              onChange={(e) => up({ files: { trashDays: Math.max(0, Math.min(365, Number(e.target.value) || 0)) } })} />
+          </Field>
         </div>
       </Card>
 
@@ -271,12 +382,68 @@ export function SettingsPage() {
         </div>
         <p className="mt-2 text-xs text-slate-500">{t("settings.spendCapHint")}</p>
       </Card>
+
+      <ChangePasswordCard />
     </div>
   );
 }
 
+/** Owner password change (POST /api/auth/password). Independent of the
+ *  Settings Save button; the server re-issues this session's cookie and
+ *  invalidates every other session. */
+function ChangePasswordCard() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState(false);
+
+  const submit = async () => {
+    setError(""); setDone(false);
+    if (!current) return setError(t("auth.require"));
+    if (next.length < 10) return setError(t("auth.passwordTooShort"));
+    if (next !== confirm) return setError(t("auth.passwordsMismatch"));
+    setBusy(true);
+    try {
+      await api.post("/api/auth/password", { current, next });
+      setCurrent(""); setNext(""); setConfirm("");
+      setDone(true);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>{t("settings.changePassword")}</CardHeader>
+      <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+        <div className="grid md:grid-cols-3 gap-3">
+          <Field label={t("settings.currentPassword")}>
+            <Input type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+          </Field>
+          <Field label={t("settings.newPassword")}>
+            <Input type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} />
+          </Field>
+          <Field label={t("auth.confirmPassword")}>
+            <Input type="password" autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+          </Field>
+        </div>
+        <p className="text-xs text-slate-500">{t("settings.changePasswordHint")}</p>
+        {error && <p className="text-sm text-red-400">{error}</p>}
+        {done && <p className="text-sm text-green-400">{t("settings.passwordChanged")}</p>}
+        <Button variant="accent" type="submit" loading={busy} disabled={!current || !next || !confirm}>
+          {t("settings.changePassword")}
+        </Button>
+      </form>
+    </Card>
+  );
+}
+
 /** Fetches the provider's model list and lets the owner tick which ones to enable. */
-function ModelPicker({ provider, enabled, onChange }: { provider: ProviderConfig; enabled: string[]; onChange: (models: string[]) => void }) {
+function ModelPicker({ provider, enabled, onChange, onContexts }: { provider: ProviderConfig; enabled: string[]; onChange: (models: string[]) => void; onContexts: (found: Record<string, number>) => void }) {
   const [available, setAvailable] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -285,11 +452,18 @@ function ModelPicker({ provider, enabled, onChange }: { provider: ProviderConfig
 
   const fetchModels = async () => {
     setBusy(true); setError("");
-    const r = await api.post<{ ok: boolean; models?: string[]; error?: string }>("/api/providers/models", {
+    type R = { ok: boolean; models?: string[]; contexts?: Record<string, number>; error?: string };
+    const r = await api.post<R>("/api/providers/models", {
       id: provider.id || undefined, baseUrl: provider.baseUrl || undefined, apiKey: provider.apiKey || undefined,
-    }).catch((e) => ({ ok: false, error: (e as Error).message } as { ok: boolean; models?: string[]; error?: string }));
+    }).catch((e) => ({ ok: false, error: (e as Error).message } as R));
     setBusy(false);
-    if (r.ok) setAvailable(r.models ?? []); else setError(r.error ?? "Failed");
+    if (r.ok) {
+      setAvailable(r.models ?? []);
+      // Remember every reported window; saving keeps only the enabled models'.
+      if (r.contexts && Object.keys(r.contexts).length) {
+        onContexts(r.contexts);
+      }
+    } else setError(r.error ?? "Failed");
   };
 
   const all = [...new Set([...enabled, ...available])];
@@ -318,6 +492,37 @@ function ModelPicker({ provider, enabled, onChange }: { provider: ProviderConfig
         <Input className="h-8" placeholder={t("settings.addModelManually")} value={manual} onChange={(e) => setManual(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && manual.trim()) { toggle(manual.trim(), true); setManual(""); } }} />
       </div>
+    </div>
+  );
+}
+
+/** One context-window field per enabled model. Empty means "use the
+ *  provider default, else the guess from the model name". */
+function ModelContextFields({ provider, models, onChange }: { provider: ProviderConfig; models: string[]; onChange: (v: Record<string, number> | undefined) => void }) {
+  if (!models.length) return null;
+  const own = provider.modelContext ?? {};
+  const set = (m: string, raw: string) => {
+    const next = { ...own };
+    const n = Math.floor(Number(raw));
+    if (raw === "" || !Number.isFinite(n) || n <= 0) delete next[m]; else next[m] = Math.max(1024, n);
+    onChange(Object.keys(next).length ? next : undefined);
+  };
+  return (
+    <div className="space-y-1">
+      <div className="text-xs text-slate-400">{t("settings.modelContext")}</div>
+      <div className="max-h-56 overflow-y-auto grid sm:grid-cols-2 gap-x-4 gap-y-1 border border-ink-700 rounded-lg p-2">
+        {models.map((m) => {
+          const fallback = (provider.contextWindow as number | undefined) || guessContextWindow(m);
+          return (
+            <label key={m} className="flex items-center gap-2 min-w-0">
+              <span className="truncate font-mono text-xs flex-1" title={m}>{m}</span>
+              <Input className="h-7 w-32 text-xs" type="number" min={1024} placeholder={fallback.toLocaleString()}
+                value={own[m] ?? ""} onChange={(e) => set(m, e.target.value)} />
+            </label>
+          );
+        })}
+      </div>
+      <p className="text-xs text-slate-500">{t("settings.modelContextHint")}</p>
     </div>
   );
 }

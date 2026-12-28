@@ -97,6 +97,9 @@ async function setSettings(patch: Record<string, unknown>) {
   const data = { ...((row?.data as object) ?? {}), memory: { enabled: false, topK: 5, autoExtract: false, autoSummarize: false }, ...patch };
   if (row) await db.update(settingsTable).set({ data }).where(eq(settingsTable.id, "singleton"));
   else await db.insert(settingsTable).values({ id: "singleton", data, updatedAt: new Date() });
+  // Direct DB writes bypass the settings API; drop the read cache the
+  // way PUT /api/settings does.
+  (await import("../src/llm/config")).invalidateSettingsCache();
 }
 
 async function newConversation(title: string) {
@@ -116,7 +119,7 @@ async function waitPending(kind: string, conversationId: string) {
 
 describe.skipIf(!hasDb)("new features", () => {
   beforeAll(async () => {
-    process.env.ENCRYPTION_KEY ??= "e".repeat(64);
+    process.env.ENCRYPTION_KEY = "e".repeat(64); // same key as the other DB tests (they share the vault table)
     process.env.WORKSPACE_ROOT = await mkdtemp(path.join(os.tmpdir(), "om-feat-"));
     await runMigrations();
     registerAdapter("mock-feat", () => mockAdapter());
@@ -188,16 +191,29 @@ describe.skipIf(!hasDb)("new features", () => {
     expect((await run).text).toContain("User answered: blue");
   });
 
-  it("python code_run is executed by a browser and returns its output", async () => {
+  it("python code_run runs on the server without a browser", async () => {
     script = (msgs, step) => step === 0
-      ? { toolCalls: [{ id: "p1", name: "code_run", arguments: JSON.stringify({ language: "python", code: "print(6*7)" }) }] }
+      ? { toolCalls: [{ id: "p0", name: "code_run", arguments: JSON.stringify({ language: "python", code: "print(6*7)" }) }] }
       : { text: String((msgs.at(-1) as { content: string }).content) };
-    const id = await newConversation("python");
-    const run = runAgentTurn({ conversationId: id, userInput: "compute", approvalTimeoutMs: 10_000 });
-    const job = await waitPending("client_exec", id);
-    expect((job.payload as { code: string }).code).toBe("print(6*7)");
-    await respondInteraction(job.id, { stdout: "42" });
-    expect((await run).text).toBe("42");
+    const id = await newConversation("python-server");
+    expect((await runAgentTurn({ conversationId: id, userInput: "compute" })).text.trim()).toBe("42");
+  }, 60_000);
+
+  it("python code_run falls back to a browser when the server has no Pyodide", async () => {
+    process.env.CODE_RUN_PYTHON = "browser";
+    try {
+      script = (msgs, step) => step === 0
+        ? { toolCalls: [{ id: "p1", name: "code_run", arguments: JSON.stringify({ language: "python", code: "print(6*7)" }) }] }
+        : { text: String((msgs.at(-1) as { content: string }).content) };
+      const id = await newConversation("python");
+      const run = runAgentTurn({ conversationId: id, userInput: "compute", approvalTimeoutMs: 10_000 });
+      const job = await waitPending("client_exec", id);
+      expect((job.payload as { code: string }).code).toBe("print(6*7)");
+      await respondInteraction(job.id, { stdout: "42" });
+      expect((await run).text).toBe("42");
+    } finally {
+      delete process.env.CODE_RUN_PYTHON;
+    }
   });
 
   it("group chat: round-robin, @mention and debate", async () => {
@@ -264,7 +280,8 @@ describe.skipIf(!hasDb)("new features", () => {
   });
 
   it("auto-summarizes history beyond the window", async () => {
-    await setSettings({ memory: { enabled: false, topK: 5, autoExtract: false, autoSummarize: true } });
+    // 31 turns = 62 messages: past a 60-message window.
+    await setSettings({ memory: { enabled: false, topK: 5, autoExtract: false, autoSummarize: true }, agent: { historyMessages: 60 } });
     let system = "";
     script = (msgs) => msgs.length === 1 && String((msgs[0] as { content: string }).content).startsWith("Previous summary")
       ? { text: "SUMMARY: user talked about apples" }
@@ -278,6 +295,6 @@ describe.skipIf(!hasDb)("new features", () => {
     expect(system).toContain("SUMMARY: user talked about apples");
     const [conv] = await getDb().select().from(conversations).where(eq(conversations.id, id));
     expect(conv!.summary).toContain("apples");
-    await setSettings({});
+    await setSettings({ agent: {} });
   }, 60_000);
 });

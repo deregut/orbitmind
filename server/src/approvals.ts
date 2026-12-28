@@ -1,6 +1,6 @@
 import { getDb } from "./db/client";
 import { approvals } from "./db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, lt, ne, or } from "drizzle-orm";
 
 /**
  * Human-in-the-loop interactions, stored in the `approvals` table:
@@ -46,6 +46,38 @@ export interface InteractionResult {
 }
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * Retention (enforced by the scheduler tick, see scheduler/index.ts):
+ *  - a row still "pending" after PENDING_APPROVAL_TTL_MS is marked
+ *    "expired". Every live caller gives up well before that (default
+ *    timeout 10 min, direct tool calls 5 min), so anything older is an
+ *    orphan left by a restart/crash and can never be answered usefully.
+ *  - a resolved row (approved / denied / answered / expired) is deleted
+ *    RESOLVED_APPROVAL_RETENTION_MS after it was resolved; the row is only
+ *    an inbox record once the caller has its answer.
+ */
+export const PENDING_APPROVAL_TTL_MS = 60 * 60_000;
+export const RESOLVED_APPROVAL_RETENTION_MS = 30 * 24 * 60 * 60_000;
+
+/** Expire orphaned pending rows and delete old resolved rows. */
+export async function cleanupApprovals(now = new Date()): Promise<{ expired: number; deleted: number }> {
+  const db = getDb();
+  const expiredRows = await db.update(approvals)
+    .set({ status: "expired", resolvedAt: now })
+    .where(and(eq(approvals.status, "pending"), lt(approvals.createdAt, new Date(now.getTime() - PENDING_APPROVAL_TTL_MS))))
+    .returning({ id: approvals.id });
+  const cutoff = new Date(now.getTime() - RESOLVED_APPROVAL_RETENTION_MS);
+  const deletedRows = await db.delete(approvals)
+    .where(and(
+      ne(approvals.status, "pending"),
+      // resolvedAt is set on every resolution path; the createdAt fallback
+      // covers rows resolved before that was true.
+      or(lt(approvals.resolvedAt, cutoff), and(isNull(approvals.resolvedAt), lt(approvals.createdAt, cutoff))),
+    ))
+    .returning({ id: approvals.id });
+  return { expired: expiredRows.length, deleted: deletedRows.length };
+}
 
 export async function requestInteraction(req: InteractionRequest): Promise<InteractionResult> {
   const db = getDb();

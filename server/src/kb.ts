@@ -6,7 +6,7 @@ import { embed } from "./providers/embedding";
 import { loadSettings } from "./llm/config";
 import { tokenizeBigrams, hybridSearch } from "./db/hybrid";
 import { effectiveRerank, rerankDocuments } from "./llm/rerank";
-import type { ModelProviderConfig, Settings, KBSearchResult } from "@orbitmind/shared";
+import type { ModelProviderConfig, Settings, KBSearchResult, KBConfig } from "@orbitmind/shared";
 
 /**
  * Knowledge-base ingestion pipeline:
@@ -149,22 +149,78 @@ export async function reembedAll(onProgress?: (done: number, total: number) => v
 }
 
 
+export interface EffectiveKbConfig {
+  enabled: boolean;
+  /** Include global (project-less) chunks. False = project chunks only. */
+  includeGlobal: boolean;
+  topK: number;
+}
+
 /**
- * Hybrid search over the knowledge base (global + the project's own), with
- * optional reranking. Used by the kb_search tool and by automatic retrieval.
+ * Resolve KB behaviour: a project's own kbConfig overrides the global
+ * Settings → Knowledge base values field by field (enabled, global, topK).
+ * `global: false` means project-only search: global chunks are excluded.
+ */
+export function effectiveKbConfig(
+  settingsKb: Partial<KBConfig> | null | undefined,
+  projectKb: Partial<KBConfig> | null | undefined,
+  requestedTopK: number,
+): EffectiveKbConfig {
+  const topK = projectKb?.topK && projectKb.topK > 0 ? projectKb.topK : requestedTopK;
+  return {
+    enabled: projectKb?.enabled ?? settingsKb?.enabled ?? true,
+    includeGlobal: projectKb?.global ?? settingsKb?.global ?? true,
+    topK: Math.max(1, Math.min(Math.floor(topK) || 6, 50)),
+  };
+}
+
+export interface SearchKnowledgeOptions {
+  /** The current project's kbConfig, when searching inside a project. */
+  projectKbConfig?: Partial<KBConfig> | null;
+  /** Run stop signal: aborts the query embedding wait. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Hybrid search over the knowledge base (global + the project's own, or
+ * project-only when kb.global is false), with optional reranking. Used by
+ * the kb_search tool and by automatic retrieval.
  */
 export async function searchKnowledge(
   query: string,
   projectId: string | null,
   topK: number,
   settings: Settings | null,
+  opts: SearchKnowledgeOptions = {},
 ): Promise<Array<KBSearchResult & { filename: string }>> {
-  const q = await embed([query], "query", settings).catch((e) => {
+  const eff = effectiveKbConfig(settings?.kb, opts.projectKbConfig, topK);
+  if (!eff.enabled) return [];
+  // Project-only search outside a project has nothing it may return.
+  if (!eff.includeGlobal && !projectId) return [];
+  // Nothing to search: skip the embedding (and rerank) round-trips.
+  const any = (await runRaw(
+    !eff.includeGlobal
+      ? `SELECT 1 FROM kb_chunks WHERE project_id = $1 LIMIT 1`
+      : projectId
+        ? `SELECT 1 FROM kb_chunks WHERE project_id IS NULL OR project_id = $1 LIMIT 1`
+        : `SELECT 1 FROM kb_chunks WHERE project_id IS NULL LIMIT 1`,
+    projectId ? [projectId] : [],
+  )) as unknown[];
+  if (!any.length) return [];
+  const q = await embed([query], "query", settings, opts.signal).catch((e) => {
+    if ((e as Error).name === "AbortError" || opts.signal?.aborted) throw e;
     console.warn("[kb] query embedding failed, keyword search only:", (e as Error).message);
     return { vectors: [] as number[][] };
   });
   const rerank = effectiveRerank(settings);
-  const res = await hybridSearch({ query, embedding: q.vectors[0] ?? [], bigrams: tokenizeBigrams(query), projectId, topK: rerank ? topK * 3 : topK });
+  const want = rerank ? eff.topK * 3 : eff.topK;
+  // global:false is filtered inside the hybrid SQL (projectOnly), not by
+  // over-fetching and dropping global rows here — that returned nothing
+  // whenever global chunks filled the candidate window.
+  const res = await hybridSearch({
+    query, embedding: q.vectors[0] ?? [], bigrams: tokenizeBigrams(query),
+    projectId, projectOnly: !eff.includeGlobal, topK: want,
+  });
   let ranked = res;
   if (rerank && res.length) {
     try {
@@ -174,7 +230,7 @@ export async function searchKnowledge(
       console.warn("[kb] rerank failed, using RRF order:", (e as Error).message);
     }
   }
-  ranked = ranked.slice(0, topK);
+  ranked = ranked.slice(0, eff.topK);
   const ids = [...new Set(ranked.map((r) => r.documentId))];
   const names = new Map<string, string>();
   if (ids.length) {

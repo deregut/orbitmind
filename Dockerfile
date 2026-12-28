@@ -22,10 +22,11 @@ RUN pnpm --filter @orbitmind/shared build \
  && pnpm --filter @orbitmind/server build \
  && pnpm --filter @orbitmind/web build
 
-# Runtime needs only the one external module (quickjs-emscripten + its WASM).
+# Runtime needs only the external WASM modules: quickjs-emscripten (code_run
+# JavaScript) and pyodide (code_run Python).
 RUN mkdir -p /out/server && cd /out/server \
  && echo '{"type":"module","private":true}' > package.json \
- && npm install --omit=dev --no-audit --no-fund quickjs-emscripten@0.31.0
+ && npm install --omit=dev --no-audit --no-fund quickjs-emscripten@0.31.0 pyodide@0.27.2
 
 # ---- Stage 2: production runtime (single container) ----
 FROM node:20-alpine AS runtime

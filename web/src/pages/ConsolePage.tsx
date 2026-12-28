@@ -11,8 +11,11 @@ import { Modal } from "../components/ui/modal";
 import { ModelSelect } from "../components/ModelSelect";
 import { InteractionCard, type Interaction } from "../components/InteractionCard";
 import { BUILTIN_TOOLS } from "@orbitmind/shared";
+import { PermissionSelect } from "../components/PermissionSelect";
+import { GenerationFields } from "../components/GenerationFields";
+import type { GenerationParams } from "@orbitmind/shared";
 
-interface Agent { id: string; name: string; description?: string; model: string; systemPrompt?: string | null; tools: string[]; enabled: boolean; projectId?: string | null; a2aEnabled?: boolean }
+interface Agent { id: string; name: string; description?: string; model: string; systemPrompt?: string | null; tools: string[]; enabled: boolean; projectId?: string | null; a2aEnabled?: boolean; permissionMode?: string; maxSteps?: number | null; generation?: GenerationParams }
 interface Task { id: string; title: string; status: string; priority: string; agentId: string; result?: string | null; conversationId?: string | null; dependsOn: string[]; createdAt: string }
 interface Remote { id: string; name: string; url: string; enabled: boolean; card?: { name?: string; description?: string; skills?: Array<{ name?: string }> } | null }
 type Tab = "agents" | "tasks" | "approvals" | "remote";
@@ -55,8 +58,15 @@ export function ConsolePage() {
   };
   useEffect(() => {
     load();
-    const iv = setInterval(load, 4000);
-    return () => clearInterval(iv);
+    // Pause while hidden (each load is four API calls); refresh at once
+    // when the tab comes back.
+    const iv = setInterval(() => { if (!document.hidden) load(); }, 4000);
+    const onVisible = () => { if (!document.hidden) load(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   const wrap = async (fn: () => Promise<unknown>) => {
@@ -69,6 +79,7 @@ export function ConsolePage() {
     const payload = {
       name: editing.name, description: editing.description ?? "", model: editing.model ?? "",
       systemPrompt: editing.systemPrompt ?? undefined, tools: editing.tools ?? [], enabled: editing.enabled ?? true,
+      permissionMode: editing.permissionMode ?? "inherit", maxSteps: editing.maxSteps ?? null, generation: editing.generation ?? {},
     };
     if (editing.id) await api.put(`/api/agents/${editing.id}`, payload);
     else await api.post("/api/agents", payload);
@@ -176,7 +187,7 @@ export function ConsolePage() {
                   </div>
                   <Badge>{t(`console.priority${task.priority[0]!.toUpperCase()}${task.priority.slice(1)}`)}</Badge>
                   <Badge className={STATUS_COLOR[task.status] ?? ""}>{task.status}</Badge>
-                  {task.status === "queued" && <Button size="sm" variant="ghost" onClick={(e) => { e.stopPropagation(); wrap(() => api.post(`/api/tasks/${task.id}/cancel`)); }}>{t("common.cancel")}</Button>}
+                  {(task.status === "queued" || task.status === "running") && <Button size="sm" variant="ghost" onClick={(e) => { e.stopPropagation(); wrap(() => api.post(`/api/tasks/${task.id}/cancel`)); }}>{t("common.cancel")}</Button>}
                   {task.conversationId && <Button size="sm" variant="ghost" onClick={(e) => { e.stopPropagation(); navigate(`/chat/${task.conversationId}`); }}>↗</Button>}
                 </div>
                 {expanded === task.id && task.result && <pre className="mt-2 text-xs text-slate-300 whitespace-pre-wrap max-h-64 overflow-auto">{task.result}</pre>}
@@ -244,6 +255,13 @@ export function ConsolePage() {
                 </label>
               ))}
             </div>
+            <div className="text-xs text-slate-400">{t("console.permission")}</div>
+            <PermissionSelect value={editing.permissionMode ?? "inherit"}
+              onChange={(v) => { if (v !== "root" || window.confirm(t("perm.rootConfirm"))) setEditing({ ...editing, permissionMode: v }); }} />
+            <div className="text-xs text-slate-400">{t("gen.title")}</div>
+            <GenerationFields value={editing.generation} onChange={(generation) => setEditing({ ...editing, generation })} />
+            <Input type="number" min={1} max={1000} placeholder={t("console.maxSteps")} value={editing.maxSteps ?? ""}
+              onChange={(e) => setEditing({ ...editing, maxSteps: e.target.value === "" ? null : Math.max(1, Math.min(1000, Math.floor(Number(e.target.value)) || 1)) })} />
             <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={editing.enabled ?? true} onChange={(e) => setEditing({ ...editing, enabled: e.target.checked })} />{t("settings.enabled")}</label>
             <Button variant="accent" className="w-full justify-center" onClick={saveAgent} disabled={!editing.name}>{t("common.save")}</Button>
           </div>

@@ -1,4 +1,6 @@
 import type { ModelProviderConfig } from "@orbitmind/shared";
+import { providerTargetUrl } from "./config";
+import { fetchWithRedirectPolicy } from "../ssrf";
 
 /**
  * Multi-provider embedding support.
@@ -25,11 +27,12 @@ export async function embedTexts(
   provider: ModelProviderConfig | null,
   apiKey: string,
   texts: string[],
+  signal?: AbortSignal,
 ): Promise<EmbeddingResult[]> {
   if (texts.length > BATCH) {
     const out: EmbeddingResult[] = [];
     for (let i = 0; i < texts.length; i += BATCH) {
-      out.push(...(await embedTexts(provider, apiKey, texts.slice(i, i + BATCH))));
+      out.push(...(await embedTexts(provider, apiKey, texts.slice(i, i + BATCH), signal)));
     }
     return out;
   }
@@ -43,15 +46,18 @@ export async function embedTexts(
     }));
   }
   const model = provider.embeddingModel;
-  const base = provider.baseUrl ?? "";
+  // Same effective endpoint the vault key was bound to in resolveProvider.
+  const base = providerTargetUrl(provider).replace(/\/+$/, "");
 
   if (provider.id === "gemini") {
     const out: EmbeddingResult[] = [];
     for (const text of texts) {
-      const res = await fetch(`${base}/models/${model}:embedContent`, {
+      const res = await fetchWithRedirectPolicy(`${base}/models/${model}:embedContent`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({ content: { parts: [{ text }] } }),
+        signal,
+        timeoutMs: 60_000,
       });
       if (!res.ok) throw new Error(`Gemini embed ${res.status}: ${await res.text()}`);
       const json = (await res.json()) as { embedding?: { values?: number[] } };
@@ -63,10 +69,12 @@ export async function embedTexts(
   }
 
   // OpenAI-compatible (incl. custom providers).
-  const res = await fetch(`${base}/embeddings`, {
+  const res = await fetchWithRedirectPolicy(`${base}/embeddings`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({ model, input: texts }),
+    signal,
+    timeoutMs: 60_000,
   });
   if (!res.ok) throw new Error(`Embedding ${res.status}: ${await res.text()}`);
   const json = (await res.json()) as { data: Array<{ embedding: number[]; index?: number }>; model?: string };

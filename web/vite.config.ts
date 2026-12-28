@@ -10,8 +10,29 @@ export default defineConfig({
       includeAssets: ["favicon.ico", "apple-touch-icon.png", "icon.svg", "logo.svg"],
       workbox: {
         navigateFallbackDenylist: [/^\/api\//],
-        // Diagram engines are large and rarely used; fetch them on demand.
-        globIgnores: ["**/*Diagram*.js", "**/cytoscape*.js", "**/cynefin*.js", "**/mermaid*.js"],
+        // Diagram engines and document parsers are large and rarely used;
+        // fetch them on demand instead of precaching them on first visit.
+        // (The lowercase diagram-*, *-definition-*, swimlanes, layout,
+        // cose-bilkent, d3, dagre and shared chunk-* files are mermaid
+        // internals the old patterns missed; pdf/mammoth load only when a
+        // document is opened or attached.)
+        globIgnores: [
+          "**/*Diagram*.js",
+          "**/diagram-*.js",
+          "**/*-definition-*.js",
+          "**/cytoscape*.js",
+          "**/cynefin*.js",
+          "**/mermaid*.js",
+          "**/swimlanes*.js",
+          "**/layout-*.js",
+          "**/cose-bilkent-*.js",
+          "**/d3-*.js",
+          "**/dagre-*.js",
+          "**/chunk-*.js",
+          "**/pdf-*.js",
+          "**/pdf.worker*.js",
+          "**/mammoth-*.js",
+        ],
       },
       manifest: {
         name: "OrbitMind",
@@ -42,5 +63,18 @@ export default defineConfig({
   build: {
     target: "es2022",
     chunkSizeWarningLimit: 1000,
+    rollupOptions: {
+      output: {
+        // Name the mammoth chunk so the service worker can leave it out
+        // of the precache (it otherwise lands in an index-*.js chunk,
+        // indistinguishable from the main bundle). Naming only — unlike
+        // manualChunks this does not make it eager; it stays behind its
+        // dynamic import.
+        chunkFileNames: (chunk) =>
+          chunk.moduleIds.some((id) => id.includes("mammoth"))
+            ? "assets/mammoth-[hash].js"
+            : "assets/[name]-[hash].js",
+      },
+    },
   },
 });
