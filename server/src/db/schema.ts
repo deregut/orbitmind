@@ -73,6 +73,8 @@ export const projects = pgTable("projects", {
   kbConfig: jsonb("kb_config"),
   /** Sampling / reasoning parameters for the project's chats (GenerationParams). */
   generation: jsonb("generation").notNull().default({}),
+  /** MCP connection ids switched off for this project; every other enabled server stays on. */
+  mcpDisabled: jsonb("mcp_disabled").$type<string[]>().notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

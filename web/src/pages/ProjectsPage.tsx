@@ -21,11 +21,16 @@ interface Project {
   defaultPermissionMode: string;
   filesRoot?: string | null;
   generation?: GenerationParams;
+  mcpDisabled?: string[];
 }
 
+interface McpServer { id: string; name: string; enabled: boolean; tools: string[] }
+
 // The project's folder is created by the server (projects/<name>-<id>).
-const EMPTY: { name: string; instructions: string; defaultModel: string; defaultPermissionMode: string; generation: GenerationParams } =
-  { name: "", instructions: "", defaultModel: "", defaultPermissionMode: "inherit", generation: {} };
+// mcpDisabled lists the servers unticked for the project: a new project and a
+// newly added server are both ticked by default.
+const EMPTY: { name: string; instructions: string; defaultModel: string; defaultPermissionMode: string; generation: GenerationParams; mcpDisabled: string[] } =
+  { name: "", instructions: "", defaultModel: "", defaultPermissionMode: "inherit", generation: {}, mcpDisabled: [] };
 
 export function ProjectsPage() {
   const navigate = useNavigate();
@@ -34,14 +39,22 @@ export function ProjectsPage() {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState(EMPTY);
   const [error, setError] = useState("");
+  const [mcps, setMcps] = useState<McpServer[]>([]);
 
   const load = () => api.get<Project[]>("/api/projects").then(setProjects).catch(() => {});
   useEffect(() => { load(); }, []);
+  // Fresh list each time the dialog opens, so a server added meanwhile shows up.
+  useEffect(() => { if (open) api.get<McpServer[]>("/api/mcp").then(setMcps).catch(() => setMcps([])); }, [open]);
+
+  const toggleMcp = (id: string, on: boolean) => setForm((f) => ({
+    ...f,
+    mcpDisabled: on ? f.mcpDisabled.filter((x) => x !== id) : [...f.mcpDisabled.filter((x) => x !== id), id],
+  }));
 
   const startNew = () => { setEditing(null); setForm(EMPTY); setError(""); setOpen(true); };
   const startEdit = (p: Project) => {
     setEditing(p.id);
-    setForm({ name: p.name, instructions: p.instructions, defaultModel: p.defaultModel, defaultPermissionMode: p.defaultPermissionMode, generation: p.generation ?? {} });
+    setForm({ name: p.name, instructions: p.instructions, defaultModel: p.defaultModel, defaultPermissionMode: p.defaultPermissionMode, generation: p.generation ?? {}, mcpDisabled: p.mcpDisabled ?? [] });
     setError("");
     setOpen(true);
   };
@@ -49,7 +62,9 @@ export function ProjectsPage() {
   const save = async () => {
     setError("");
     try {
-      const payload = { ...form };
+      // Keep only ids of servers that still exist.
+      const known = new Set(mcps.map((m) => m.id));
+      const payload = { ...form, mcpDisabled: form.mcpDisabled.filter((id) => known.has(id)) };
       if (editing) await api.put(`/api/projects/${editing}`, payload);
       else await api.post("/api/projects", payload);
       setOpen(false);
@@ -110,6 +125,23 @@ export function ProjectsPage() {
             onChange={(v) => { if (v !== "root" || window.confirm(t("perm.rootConfirm"))) setForm({ ...form, defaultPermissionMode: v }); }} />
           <div className="text-xs text-slate-400">{t("gen.title")}</div>
           <GenerationFields value={form.generation} onChange={(generation) => setForm({ ...form, generation })} />
+          <div className="text-xs text-slate-400">{t("project.mcp")}</div>
+          <p className="text-xs text-slate-500">{t("project.mcpHint")}</p>
+          {mcps.length === 0
+            ? <p className="text-xs text-slate-500">{t("project.mcpNone")}</p>
+            : (
+              <div className="space-y-1">
+                {mcps.map((m) => (
+                  <label key={m.id} className={`flex items-center gap-2 text-sm ${m.enabled ? "" : "opacity-50"}`}>
+                    <input type="checkbox" checked={!form.mcpDisabled.includes(m.id)} onChange={(e) => toggleMcp(m.id, e.target.checked)} />
+                    <span>{m.name}</span>
+                    <span className="text-xs text-slate-500">
+                      {m.enabled ? t("project.mcpTools", { count: String((m.tools ?? []).length) }) : t("project.mcpOffGlobally")}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
           {error && <p className="text-xs text-red-400">{error}</p>}
           <Button variant="accent" className="w-full justify-center" onClick={save} disabled={!form.name.trim()}>{t("common.save")}</Button>
         </div>

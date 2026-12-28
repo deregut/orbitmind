@@ -319,6 +319,8 @@ export const ProjectCreate = z.object({
     chunkOverlap: z.number().int().min(0).max(2000).optional(),
   }).nullable().optional(),
   generation: generationSchema.optional(),
+  /** MCP connection ids unticked for this project (default: none, all on). */
+  mcpDisabled: z.array(z.string().uuid()).max(500).optional(),
 });
 const ProjectUpdate = ProjectCreate.partial();
 
