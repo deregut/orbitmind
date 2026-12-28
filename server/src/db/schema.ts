@@ -27,7 +27,7 @@ export const conversations = pgTable("conversations", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   archived: boolean("archived").notNull().default(false),
   model: text("model").notNull(),
-  permissionMode: text("permission_mode").notNull().default("inherit"),
+  permissionMode: text("permission_mode").notNull().default("auto"),
   permission: jsonb("permission").notNull().default({}),
   rootMessageIds: jsonb("root_message_ids").notNull().default([]),
   /** Leaf of the branch currently shown / continued. */
@@ -35,11 +35,7 @@ export const conversations = pgTable("conversations", {
   /** Rolling summary of messages older than the history window. */
   summary: text("summary"),
   summaryUpto: timestamp("summary_upto", { withTimezone: true }),
-  /** Sampling / reasoning parameters for this conversation (GenerationParams). */
-  generation: jsonb("generation").notNull().default({}),
-}, (t) => [
-  index("conversations_updated_idx").on(t.updatedAt),
-]);
+});
 
 export const messages = pgTable("messages", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -67,14 +63,10 @@ export const projects = pgTable("projects", {
   name: text("name").notNull(),
   instructions: text("instructions").notNull().default(""),
   defaultModel: text("default_model").notNull(),
-  defaultPermissionMode: text("default_permission_mode").notNull().default("inherit"),
+  defaultPermissionMode: text("default_permission_mode").notNull().default("auto"),
   permission: jsonb("permission").notNull().default({}),
   filesRoot: text("files_root"),
   kbConfig: jsonb("kb_config"),
-  /** Sampling / reasoning parameters for the project's chats (GenerationParams). */
-  generation: jsonb("generation").notNull().default({}),
-  /** MCP connection ids switched off for this project; every other enabled server stays on. */
-  mcpDisabled: jsonb("mcp_disabled").$type<string[]>().notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -90,8 +82,6 @@ export const files = pgTable("files", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   deleted: boolean("deleted").notNull().default(false),
-  /** When the file went to the trash; purged after Settings → files.trashDays. */
-  deletedAt: timestamp("deleted_at", { withTimezone: true }),
   /** "object" = Neon Object Storage key, "local" = workspace-relative path. */
   source: text("source").notNull().default("object"),
 });
@@ -129,7 +119,6 @@ export const kbChunks = pgTable("kb_chunks", {
 }, (t) => [
   index("kb_chunks_project_idx").on(t.projectId),
   index("kb_chunks_doc_idx").on(t.documentId),
-  index("kb_chunks_bigrams_idx").using("gin", t.bigrams),
 ]);
 
 export type MemoryScope = "global" | "project" | "conversation";
@@ -186,12 +175,6 @@ export const agents = pgTable("agents", {
   systemPrompt: text("system_prompt"),
   tools: jsonb("tools").notNull().default([]),
   enabled: boolean("enabled").notNull().default(true),
-  /** Permission for this agent's runs; "inherit" = project, then Settings. */
-  permissionMode: text("permission_mode").notNull().default("inherit"),
-  /** Step budget per run; null = Settings → agent.taskMaxSteps. */
-  maxSteps: integer("max_steps"),
-  /** Sampling / reasoning parameters for this agent (GenerationParams). */
-  generation: jsonb("generation").notNull().default({}),
   /** sha256 of the bearer token other agents use to call this one over A2A (null = not exposed). */
   a2aTokenHash: text("a2a_token_hash"),
 });
@@ -210,8 +193,6 @@ export const tasks = pgTable("tasks", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   startedAt: timestamp("started_at", { withTimezone: true }),
   finishedAt: timestamp("finished_at", { withTimezone: true }),
-  /** Last sign of life from the worker running this task (null = never). */
-  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
 });
 
 export const groupChats = pgTable("group_chats", {
@@ -305,27 +286,4 @@ export const remoteAgents = pgTable("remote_agents", {
   card: jsonb("card"),
   enabled: boolean("enabled").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
-
-/** One row per agent run in progress, shared by every server instance: it
- *  keeps a conversation to one run at a time, tells any instance which runs
- *  are live (heartbeat), and carries a stop request to the instance that
- *  owns the run. */
-export const agentRuns = pgTable("agent_runs", {
-  conversationId: uuid("conversation_id").primaryKey(),
-  instanceId: text("instance_id").notNull(),
-  startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
-  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }).notNull().defaultNow(),
-  stopRequested: boolean("stop_requested").notNull().default(false),
-});
-
-/** The agent's todo list for one conversation (one row per conversation).
- *  `items` is the serialized list; no FK so a restore never fails on a
- *  todo whose conversation row is gone. */
-export const todos = pgTable("todos", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  conversationId: uuid("conversation_id").notNull().unique(),
-  items: jsonb("items").notNull().default([]),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });

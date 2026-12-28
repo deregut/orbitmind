@@ -25,61 +25,43 @@ interface FileRow {
   version: number;
   mime: string;
   source?: "object" | "local";
-  deletedAt?: string | null;
-  purgeAt?: string | null;
 }
-interface StorageInfo { objectStorage: boolean; configured: boolean; active: boolean; error?: string; trashDays: number }
 interface Version { version: number; size: number; createdAt: string }
 
 const PART_SIZE = 16 * 1024 * 1024;      // 16 MiB parts
 const MULTIPART_THRESHOLD = 64 * 1024 * 1024;
 
-/** One project's files (its own folder in the workspace). */
-export function FilesPage({ projectId, title }: { projectId?: string; title?: string } = {}) {
-  const q = projectId ? `projectId=${encodeURIComponent(projectId)}` : "";
+export function FilesPage() {
   const [files, setFiles] = useState<FileRow[]>([]);
   const [uploading, setUploading] = useState("");
   const [error, setError] = useState("");
   const [versions, setVersions] = useState<{ file: FileRow; list: Version[] } | null>(null);
   const [preview, setPreview] = useState<{ file: FileRow; kind: PreviewKind; text?: string; html?: string } | null>(null);
 
-  const [storage, setStorage] = useState<StorageInfo | null>(null);
-  const objectStorage = storage?.objectStorage ?? false;
-  const [trash, setTrash] = useState(false);
-  const [trashCount, setTrashCount] = useState(0);
-  const listUrl = (inTrash: boolean) => `/api/files?${[q, inTrash ? "trash=1" : ""].filter(Boolean).join("&")}`;
-  const load = () => {
-    api.get<FileRow[]>(listUrl(trash)).then(setFiles).catch(() => {});
-    api.get<FileRow[]>(listUrl(true)).then((l) => setTrashCount(l.length)).catch(() => {});
-  };
+  const [objectStorage, setObjectStorage] = useState(true);
+  const load = () => api.get<FileRow[]>("/api/files").then(setFiles).catch(() => {});
   useEffect(() => {
     load();
-    api.get<StorageInfo>("/api/files/storage").then(setStorage).catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, trash]);
+    api.get<{ objectStorage: boolean }>("/api/files/storage").then((r) => setObjectStorage(r.objectStorage)).catch(() => {});
+  }, []);
 
   const uploadOne = async (file: File) => {
     if (!objectStorage) {
       // No S3 configured: stream the file straight into the workspace volume.
       setUploading(file.name);
-      const res = await fetch(`/api/files/upload?name=${encodeURIComponent(file.name)}${q ? `&${q}` : ""}`, {
+      const res = await fetch(`/api/files/upload?name=${encodeURIComponent(file.name)}`, {
         method: "POST", body: file, credentials: "include",
         headers: { "content-type": file.type || "application/octet-stream" },
       });
       if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? `Upload failed (${res.status})`);
       return;
     }
-    // Object storage: the file goes to the project's folder (uploads/<name>)
-    // in the bucket, straight from the browser.
+    const safeName = file.name.replace(/[^\w.\-]+/g, "_").slice(-120) || "file";
+    const key = `files/${Date.now()}-${safeName}`;
     const mime = file.type || "application/octet-stream";
-    const target = { name: file.name, projectId: projectId ?? null, mime };
-    let key = "";
-    let path: string | undefined;
     if (file.size >= MULTIPART_THRESHOLD) {
       const partCount = Math.ceil(file.size / PART_SIZE);
-      const mp = await api.post<{ uploadId: string; partUrls: string[]; key: string; path?: string }>("/api/files/multipart", { ...target, partCount });
-      key = mp.key;
-      path = mp.path;
+      const mp = await api.post<{ uploadId: string; partUrls: string[] }>("/api/files/multipart", { key, partCount, mime });
       try {
         const parts: Array<{ partNumber: number; etag: string }> = [];
         for (let i = 0; i < partCount; i++) {
@@ -97,14 +79,11 @@ export function FilesPage({ projectId, title }: { projectId?: string; title?: st
       }
     } else {
       setUploading(file.name);
-      const pre = await api.post<{ url: string; key: string; path?: string }>("/api/files/presign", target);
-      const url = pre.url;
-      key = pre.key;
-      path = pre.path;
+      const { url } = await api.post<{ url: string }>("/api/files/presign", { key, mime });
       const put = await fetch(url, { method: "PUT", body: file, headers: { "content-type": mime } });
       if (!put.ok) throw new Error(`Upload failed (${put.status})`);
     }
-    await api.post("/api/files/meta", { name: path ?? file.name, mime, size: file.size, storageKey: key, projectId: projectId ?? null, path });
+    await api.post("/api/files/meta", { name: file.name, mime, size: file.size, storageKey: key });
   };
 
   const upload = async (list: FileList) => {
@@ -147,47 +126,25 @@ export function FilesPage({ projectId, title }: { projectId?: string; title?: st
     load();
   };
 
-  const days = storage?.trashDays ?? 7;
   const remove = async (f: FileRow) => {
-    const now = trash || days === 0;
-    if (!window.confirm(now ? t("files.deleteNowConfirm") : t("files.deleteConfirm", { days }))) return;
-    await api.del(`/api/files/${f.id}${now ? "?permanent=1" : ""}`);
-    load();
-  };
-  const restoreFromTrash = async (f: FileRow) => {
-    try { await api.post(`/api/files/${f.id}/restore`, {}); } catch (e) { setError((e as Error).message); }
-    load();
-  };
-  const emptyTrash = async () => {
-    if (!window.confirm(t("files.emptyTrashConfirm"))) return;
-    await api.del(`/api/files/trash${q ? `?${q}` : ""}`);
+    if (!window.confirm(t("files.deleteConfirm"))) return;
+    await api.del(`/api/files/${f.id}`);
     load();
   };
 
   return (
     <div className="p-6 max-w-4xl mx-auto">
       <div className="flex items-center justify-between mb-5">
-        <h1 className="text-xl font-semibold">{title ?? t("nav.files")}</h1>
+        <h1 className="text-xl font-semibold">{t("nav.files")}</h1>
         <div className="flex items-center gap-2">
-        <Button size="sm" variant={trash ? "accent" : "outline"} onClick={() => setTrash(!trash)}>
-          {trash ? `← ${t("files.backToFiles")}` : `🗑 ${t("files.trash")}${trashCount ? ` (${trashCount})` : ""}`}
-        </Button>
-        {trash && files.length > 0 && <Button size="sm" variant="danger" onClick={emptyTrash}>{t("files.emptyTrash")}</Button>}
-        {!trash && files.length > 0 && <a href={`/api/files/zip${q ? `?${q}` : ""}`} download className="inline-flex items-center h-9 px-4 rounded-lg border border-ink-700 text-sm hover:bg-ink-800">{t("files.downloadZip")}</a>}
-        {!trash && <label className={`cursor-pointer inline-flex items-center h-9 px-4 rounded-lg bg-accent text-white text-sm font-medium hover:opacity-90 ${uploading ? "opacity-50 pointer-events-none" : ""}`}>
+        {files.length > 0 && <a href="/api/files/zip" download className="inline-flex items-center h-9 px-4 rounded-lg border border-ink-700 text-sm hover:bg-ink-800">{t("files.downloadZip")}</a>}
+        <label className={`cursor-pointer inline-flex items-center h-9 px-4 rounded-lg bg-accent text-white text-sm font-medium hover:opacity-90 ${uploading ? "opacity-50 pointer-events-none" : ""}`}>
           {uploading ? `${t("files.uploading")} ${uploading}` : t("files.upload")}
           <input type="file" multiple className="hidden" disabled={!!uploading}
             onChange={(e) => { if (e.target.files?.length) upload(e.target.files); e.target.value = ""; }} />
-        </label>}
+        </label>
         </div>
       </div>
-      {storage && (
-        <p className={`text-xs mb-3 ${storage.configured && !storage.active ? "text-amber-400" : "text-slate-500"}`}>
-          {storage.configured && !storage.active
-            ? t("files.storageFailed", { error: storage.error ?? "?" })
-            : storage.active ? t("files.storageS3", { endpoint: "S3" }) : t("files.storageLocal")}
-        </p>
-      )}
       {error && <p className="text-sm text-red-400 mb-3">{error}</p>}
 
       <div className="space-y-2">
@@ -196,28 +153,16 @@ export function FilesPage({ projectId, title }: { projectId?: string; title?: st
             <span className="text-lg">{f.mime.startsWith("image/") ? "🖼️" : "📄"}</span>
             <div className="flex-1 min-w-0">
               <div className="text-sm font-medium truncate">{f.name}</div>
-              <div className="text-xs text-slate-500">
-                {(f.size / 1024).toFixed(1)} KB · v{f.version}
-                {trash && f.purgeAt ? ` · ${t("files.purgeOn", { date: new Date(f.purgeAt).toLocaleDateString() })}` : ""}
-              </div>
+              <div className="text-xs text-slate-500">{(f.size / 1024).toFixed(1)} KB · v{f.version} · {f.source === "local" ? t("files.workspace") : t("files.storage")}</div>
             </div>
-            {trash ? (
-              <>
-                <Button size="sm" variant="outline" onClick={() => restoreFromTrash(f)}>{t("files.restoreFromTrash")}</Button>
-                <Button size="sm" variant="danger" onClick={() => remove(f)}>{t("files.deleteForever")}</Button>
-              </>
-            ) : (
-              <>
-                <Badge>{f.mime}</Badge>
-                {previewKind(f) && <Button size="sm" variant="outline" onClick={() => showPreview(f)}>{t("files.preview")}</Button>}
-                <Button size="sm" variant="outline" onClick={() => open(f)}>{t("common.download")}</Button>
-                {f.source === "local" && <Button size="sm" variant="ghost" onClick={() => showVersions(f)}>{t("files.versions")}</Button>}
-                <Button size="sm" variant="ghost" onClick={() => remove(f)}>✕</Button>
-              </>
-            )}
+            <Badge>{f.mime}</Badge>
+            {previewKind(f) && <Button size="sm" variant="outline" onClick={() => showPreview(f)}>{t("files.preview")}</Button>}
+            <Button size="sm" variant="outline" onClick={() => open(f)}>{t("common.download")}</Button>
+            {f.source === "local" && <Button size="sm" variant="ghost" onClick={() => showVersions(f)}>{t("files.versions")}</Button>}
+            <Button size="sm" variant="ghost" onClick={() => remove(f)}>✕</Button>
           </Card>
         ))}
-        {files.length === 0 && <p className="text-slate-500 text-sm">{trash ? t("files.trashEmpty") : t("files.empty")}</p>}
+        {files.length === 0 && <p className="text-slate-500 text-sm">{t("files.empty")}</p>}
       </div>
 
       <Modal wide open={!!preview} onClose={() => setPreview(null)} title={preview?.file.name ?? ""}>

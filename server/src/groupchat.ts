@@ -1,9 +1,8 @@
-import { and, asc, eq, inArray, like } from "drizzle-orm";
-import { getDb, withTransaction } from "./db/client";
-import { agents, agentRuns, approvals, conversations, groupChatMessages, groupChats, memories, tasks, todos } from "./db/schema";
-import { recordAuxUsage, runAgentTurn, type AgentEvent } from "./agent";
-import { assertWithinSpendCap } from "./usage";
-import { createAdapter, type LLMChunk } from "./llm";
+import { and, asc, eq, inArray } from "drizzle-orm";
+import { getDb } from "./db/client";
+import { agents, conversations, groupChatMessages, groupChats } from "./db/schema";
+import { runAgentTurn, type AgentEvent } from "./agent";
+import { createAdapter } from "./llm";
 import { loadSettings, resolveModel, providerApiType } from "./llm/config";
 
 /**
@@ -40,15 +39,9 @@ function mentioned(text: string, list: AgentRow[]): AgentRow[] {
   return list.filter((a) => lower.includes(`@${a.name.toLowerCase()}`));
 }
 
-/** Title prefix shared by a group chat's hidden backing conversations
- *  (one per participating agent: `group:<chatId>:<agentId>`). */
-export function groupBackingTitlePrefix(chatId: string): string {
-  return `group:${chatId}:`;
-}
-
 async function backingConversation(chatId: string, agent: AgentRow): Promise<string> {
   const db = getDb();
-  const title = `${groupBackingTitlePrefix(chatId)}${agent.id}`;
+  const title = `group:${chatId}:${agent.id}`;
   const [existing] = await db.select({ id: conversations.id }).from(conversations)
     .where(and(eq(conversations.title, title), eq(conversations.agentId, agent.id)));
   if (existing) return existing.id;
@@ -72,26 +65,13 @@ async function quickPick(moderator: AgentRow, transcript: string, names: string[
   const settings = await loadSettings();
   const { providerId, model, resolved } = await resolveModel([moderator.model], settings);
   const adapter = createAdapter(resolved ? providerApiType(resolved.provider) : providerId, { baseUrl: resolved?.provider.baseUrl ?? "", apiKey: resolved?.apiKey ?? "" });
-  const system = `You moderate a group discussion between: ${names.join(", ")}. Decide who should speak next, or DONE if the user's request is fully handled. Reply with exactly one name from the list or DONE.`;
-  const prompt = transcript.slice(-12_000);
-  // A real LLM call like any other: respect the spend cap before it and
-  // record its usage after, or moderator mode spends invisibly.
-  await assertWithinSpendCap(settings);
   let out = "";
-  const chunks: LLMChunk[] = [];
   await adapter.chat({
     model,
-    system,
-    messages: [{ role: "user", content: prompt }],
+    system: `You moderate a group discussion between: ${names.join(", ")}. Decide who should speak next, or DONE if the user's request is fully handled. Reply with exactly one name from the list or DONE.`,
+    messages: [{ role: "user", content: transcript.slice(-12_000) }],
     maxTokens: 20,
-  }, (c) => { chunks.push(c); if (c.type === "text") out += c.text ?? ""; });
-  await recordAuxUsage("moderator", {
-    providerId,
-    provider: resolved?.provider ?? null,
-    model,
-    conversationId: null,
-    projectId: moderator.projectId,
-  }, chunks, `${system}\n\n${prompt}`, out);
+  }, (c) => { if (c.type === "text") out += c.text ?? ""; });
   const answer = out.trim().replace(/[^\w\s-]/g, "").toLowerCase();
   if (!answer || answer.startsWith("done")) return null;
   return names.find((n) => answer.includes(n.toLowerCase())) ?? null;
@@ -124,10 +104,7 @@ export async function postGroupMessage(
     const conversationId = await backingConversation(chatId, agent);
     const input = unseenFor(agent, await history(), participants) + (extra ? `\n\n${extra}` : "");
     const res = await runAgentTurn({
-      // kind "chat" for the chat step budget, but the input is a
-      // synthesized transcript, not the user speaking: never extract
-      // memories from it.
-      conversationId, agentId: agent.id, userInput: input, kind: "chat", extractMemories: false, signal: opts.signal,
+      conversationId, agentId: agent.id, userInput: input, maxSteps: 8, signal: opts.signal,
       onEvent: (event) => emit({ type: "agent_event", agentId: agent.id, event }),
     });
     const [msg] = await db.insert(groupChatMessages).values({
@@ -163,30 +140,4 @@ export async function postGroupMessage(
   }
   emit({ type: "done" });
   return created;
-}
-
-/**
- * Delete a group chat together with its hidden backing conversations
- * (their messages cascade via FK). The group messages themselves cascade
- * from the group_chats row. The chat id is a uuid, so it contains no LIKE
- * wildcards and the title prefix match is exact.
- */
-export async function deleteGroupChat(chatId: string): Promise<void> {
-  await withTransaction(async (db) => {
-    // Conversation-scoped rows have no FK (restore safety); clear the
-    // backing conversations' todos, memories, approvals and run claims,
-    // and unpoint tasks (their history/schedules survive).
-    const backingIds = (await db.select({ id: conversations.id }).from(conversations)
-      .where(like(conversations.title, `${groupBackingTitlePrefix(chatId)}%`))).map((r) => r.id);
-    if (backingIds.length) {
-      await db.delete(todos).where(inArray(todos.conversationId, backingIds));
-      await db.delete(memories)
-        .where(and(eq(memories.scope, "conversation"), inArray(memories.conversationId, backingIds)));
-      await db.delete(approvals).where(inArray(approvals.conversationId, backingIds));
-      await db.delete(agentRuns).where(inArray(agentRuns.conversationId, backingIds));
-      await db.update(tasks).set({ conversationId: null }).where(inArray(tasks.conversationId, backingIds));
-    }
-    await db.delete(conversations).where(like(conversations.title, `${groupBackingTitlePrefix(chatId)}%`));
-    await db.delete(groupChats).where(eq(groupChats.id, chatId));
-  });
 }

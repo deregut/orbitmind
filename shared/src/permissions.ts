@@ -53,32 +53,11 @@ export interface PermissionRule {
 export interface PermissionPolicy {
   default: ToolDecision;
   rules: PermissionRule[];
-  /** Nobody is watching: never block on a person (ask_user answers itself,
-   *  "ask" decisions are not possible). Set by the root mode. */
-  unattended?: boolean;
-}
-
-/** True when a run under this policy must never wait for a human. */
-export function isUnattended(policy: PermissionPolicy | null | undefined): boolean {
-  return !!policy?.unattended;
 }
 
 // For backward compatibility with older saved settings and code, keep the old
 // three-mode notion as a shorthand that expands to a policy.
-export type PermissionMode = "root" | "auto" | "ask" | "deny";
-
-/** A stored mode, or "inherit" (= take the next level's policy). */
-export type PermissionSetting = PermissionMode | "inherit";
-
-/** Every selectable mode, in the order the UI lists them. Each has i18n keys
- *  `perm.mode.<id>` (label) and `perm.mode.<id>.desc` (what it really does),
- *  so the settings, project, agent and chat pickers all say the same thing. */
-export const PERMISSION_MODES: PermissionMode[] = ["ask", "auto", "root", "deny"];
-export const PERMISSION_SETTINGS: PermissionSetting[] = ["inherit", ...PERMISSION_MODES];
-
-export function isPermissionMode(v: unknown): v is PermissionMode {
-  return v === "root" || v === "auto" || v === "ask" || v === "deny";
-}
+export type PermissionMode = "auto" | "ask" | "deny";
 
 /** Sensible default policy: auto-approve safe + read, ask on write, deny dangerous. */
 export const DEFAULT_POLICY: PermissionPolicy = {
@@ -94,11 +73,6 @@ export const DEFAULT_POLICY: PermissionPolicy = {
 /** Expand a legacy mode into a policy. */
 export function policyFromMode(mode: PermissionMode): PermissionPolicy {
   switch (mode) {
-    case "root":
-      // Unattended: every tool, MCP and unknown ones included, runs without
-      // asking, and nothing ever waits for a person. SSRF protection, secret
-      // domain binding and the spend cap still apply.
-      return { default: "allow", unattended: true, rules: [] };
     case "auto":
       return {
         default: "ask",
@@ -120,8 +94,6 @@ export function policyFromMode(mode: PermissionMode): PermissionPolicy {
         ],
       };
     case "deny":
-      // Read-only: reading and searching work, anything that writes, deletes,
-      // runs code or reaches the network is refused.
       return {
         default: "deny",
         rules: [
@@ -129,8 +101,6 @@ export function policyFromMode(mode: PermissionMode): PermissionPolicy {
           { risk: "read", decision: "allow" },
         ],
       };
-    default:
-      return policyFromMode("ask");
   }
 }
 
@@ -140,16 +110,6 @@ export function evaluatePolicy(
   toolName: string,
   risk: ToolRisk,
 ): ToolDecision {
-  if (policy.unattended) {
-    // Unattended runs can't ask anyone: an "ask" would only stall the task
-    // until it times out, so treat it as allow; explicit denies still hold.
-    for (const rule of policy.rules ?? []) {
-      if (rule.tool !== undefined && rule.tool !== toolName) continue;
-      if (rule.risk !== undefined && rule.risk !== risk) continue;
-      return rule.decision === "deny" ? "deny" : "allow";
-    }
-    return policy.default === "deny" ? "deny" : "allow";
-  }
   for (const rule of policy.rules ?? []) {
     if (rule.tool !== undefined && rule.tool !== toolName) continue;
     if (rule.risk !== undefined && rule.risk !== risk) continue;

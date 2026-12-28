@@ -33,14 +33,6 @@ body {
 .md-content th, .md-content td { @apply border border-ink-700 px-2 py-1 text-sm; }
 .md-content hr { @apply border-ink-700 my-4; }
 
-/* Finished chat turns: skip layout/paint for off-screen turns in long
-   conversations. contain-intrinsic-size:auto remembers each turn's real
-   height after first render, so the scrollbar stays stable. */
-.turn-cv {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 160px;
-}
-
 /* reasoning / tool cards */
 .reasoning-box {
   @apply border border-ink-700 bg-ink-900/50 rounded-lg overflow-hidden;

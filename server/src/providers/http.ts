@@ -1,7 +1,5 @@
 import type { CustomHttpConfig } from "@orbitmind/shared";
-import { hostOfTarget, resolveSecret } from "../vault";
-import { recordUsage, usageDate } from "../usage";
-import { fetchWithRedirectPolicy } from "../ssrf";
+import { resolveSecretInternal } from "../vault";
 
 /**
  * Shared plumbing for owner-configured service providers (search, embedding,
@@ -10,41 +8,8 @@ import { fetchWithRedirectPolicy } from "../ssrf";
  * the model-facing web tools, which go through the SSRF guard.
  */
 
-/**
- * Resolve the vault secret named by `keyRef` for one concrete target (a URL
- * or bare host). The secret is only decrypted when the target host is on its
- * allowedDomains; otherwise this behaves as "no key" ("") rather than
- * throwing, so a mis-bound secret never leaks to a different host and never
- * appears in an error message.
- */
-export async function keyFor(keyRef: string | undefined, target: string): Promise<string> {
-  if (!keyRef) return "";
-  const host = hostOfTarget(target);
-  if (!host) return "";
-  return (await resolveSecret(keyRef, host)) ?? "";
-}
-
-/** Rough input-token estimate (chars/4) for providers that report no usage.
- *  Only used when the provider returns no token counts of its own. */
-export function estimateInputTokens(texts: string[]): number {
-  const chars = texts.reduce((n, t) => n + t.length, 0);
-  return chars === 0 ? 0 : Math.max(1, Math.ceil(chars / 4));
-}
-
-/** Record one usage row for a non-LLM provider call (embedding/rerank/image).
- *  Cost is 0 (these configs carry no pricing); tokens are provider-reported
- *  when available, else the chars/4 estimate above. Never throws. */
-export async function recordProviderUsage(
-  kind: "embedding" | "rerank" | "image",
-  provider: string,
-  model: string,
-  inputTokens: number,
-  outputTokens = 0,
-): Promise<void> {
-  await recordUsage({
-    date: usageDate(), kind, provider, model,
-    inputTokens, outputTokens, cost: 0,
-  }).catch((e) => console.error("[usage] record failed:", (e as Error).message));
+export async function keyFor(keyRef?: string): Promise<string> {
+  return keyRef ? resolveSecretInternal(keyRef) : "";
 }
 
 export async function providerFetch(
@@ -52,9 +17,7 @@ export async function providerFetch(
   url: string,
   init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<unknown> {
-  // Manual redirect policy: a 30x to another host must not carry the
-  // configured key headers (or bounce into the internal network).
-  const res = await fetchWithRedirectPolicy(url, { ...init, timeoutMs: init.timeoutMs ?? 60_000 });
+  const res = await fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(init.timeoutMs ?? 60_000) });
   const text = await res.text();
   if (!res.ok) throw new Error(`${name} ${res.status}: ${text.slice(0, 400)}`);
   try {
@@ -94,20 +57,8 @@ export function fillTemplate(tpl: string, vars: Record<string, unknown>, mode: "
   });
 }
 
-export async function callCustom(
-  name: string,
-  cfg: CustomHttpConfig,
-  vars: Record<string, unknown>,
-  keyRef?: string,
-  explicitKey?: string,
-  signal?: AbortSignal,
-): Promise<unknown> {
+export async function callCustom(name: string, cfg: CustomHttpConfig, vars: Record<string, unknown>): Promise<unknown> {
   if (!cfg?.url) throw new Error(`${name}: custom provider needs a URL`);
-  // The `{{key}}` template variable is resolved here, bound to cfg.url's
-  // host only — never trust a caller-supplied key value, which might have
-  // been resolved for a different target. The one exception is an explicit
-  // caller-owned credential (not a vault secret), passed as explicitKey.
-  vars = { ...vars, key: explicitKey ?? (keyRef ? await keyFor(keyRef, cfg.url) : "") };
   const url = fillTemplate(cfg.url, vars, "url");
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(cfg.headers ?? {})) headers[k] = fillTemplate(v, vars, "header");
@@ -120,7 +71,7 @@ export async function callCustom(
     JSON.parse(body); // fail early with a clear error on a broken template
     if (!Object.keys(headers).some((h) => h.toLowerCase() === "content-type")) headers["content-type"] = "application/json";
   }
-  const json = await providerFetch(name, url, { method, headers, body, signal });
+  const json = await providerFetch(name, url, { method, headers, body });
   return getPath(json, cfg.resultPath);
 }
 

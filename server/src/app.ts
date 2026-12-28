@@ -4,14 +4,14 @@ import { streamSSE } from "hono/streaming";
 import { randomBytes } from "node:crypto";
 import { logger } from "hono/logger";
 import { secureHeaders } from "hono/secure-headers";
-import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import path from "node:path";
 import { z } from "zod";
-import { and, desc, eq, gte, inArray, isNull, notLike } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import { authMiddleware, authRoutes } from "./auth";
 import { getEnvConfig } from "./config";
-import { getDb, withTransaction } from "./db/client";
+import { getDb } from "./db/client";
 import * as schema from "./db/schema";
 import { createBackup, restoreBackup, listBackups } from "./backup";
 import { createA2AServer } from "./a2a-server";
@@ -19,39 +19,30 @@ import { versionInfo } from "./version";
 import { getUsageSummary, checkSpendCaps } from "./usage";
 import { listSecrets, createSecret, deleteSecret } from "./vault";
 import { beginMultipartUpload, completeMultipartUpload, abortMultipartUpload, deleteObject, presignPut, presignGet, assertObjectKey } from "./storage";
-import { schedulerTick, computeNextRun, abortTask } from "./scheduler";
+import { schedulerTick, computeNextRun } from "./scheduler";
 import { runTool, recordFileVersion, type ToolContext } from "./tools";
 import { restoreSnapshot } from "./tools/files";
 import { ingestDocument, deleteDocument, reembedAll } from "./kb";
 import { answerApproval, requestApproval, respondInteraction } from "./approvals";
 import { hashToken } from "./auth";
-import { postGroupMessage, deleteGroupChat } from "./groupchat";
+import { postGroupMessage } from "./groupchat";
 import { fetchAgentCard } from "./a2a";
 import { searchWeb } from "./providers/search";
 import { embed } from "./providers/embedding";
 import { keyFor, providerFetch } from "./providers/http";
 import { rerankDocuments, rerankConfigFrom } from "./llm/rerank";
-import { getObject, hasObjectStorage, objectStorageStatus } from "./storage";
-import { resolveInWorkspace, withFileScope, projectRoot, projectFolderFor, readBytes, writeBytes, objectKeyFor, toRel } from "./tools/files";
-import { trashFile, restoreFile, purgeFile, emptyTrash, reconcile, trashDays, purgeProjectFiles } from "./file-trash";
+import { getObject, hasObjectStorage } from "./storage";
+import { resolveInWorkspace, withFileScope, projectRoot } from "./tools/files";
 import { getToolDefinitions } from "./tools";
 import { saveMemory, SCOPES } from "./memory";
 import { createMCPServer } from "./mcp/server";
-import { reportedContext } from "./llm/context";
-import { clientForId, clearMCPToolCache, completeOAuth, connectionForState, deleteOAuthSecrets, publicRow, startOAuth } from "./mcp/registry";
+import { clientForId } from "./mcp/registry";
 import { policyFor } from "./agent";
-import { startRun, getRun, stopRun, snapshot, activeRuns, remoteRunning, followRemote, type LiveRun } from "./runs";
-import { MAX_STEPS_CAP } from "@orbitmind/shared";
-import { loadSettings, providerApiType, invalidateSettingsCache } from "./llm/config";
-import { invalidateSkillsCache, isValidSkillName, nameFromUrl, parseSkillMarkdown, rawSkillUrl, saveSkill, slugifySkillName } from "./skills";
-import { safeFetch } from "./ssrf";
-import { compress } from "hono/compress";
+import { loadSettings, providerApiType } from "./llm/config";
 
 // ---------- validation helpers ----------
 const uuid = z.string().uuid();
-const mode = z.enum(["root", "auto", "ask", "deny"]);
-/** A stored per-level mode: a real mode, or "inherit" (use the next level). */
-const modeOrInherit = z.enum(["inherit", "root", "auto", "ask", "deny"]);
+const mode = z.enum(["auto", "ask", "deny"]);
 const policySchema = z.object({
   default: z.enum(["allow", "ask", "deny"]),
   rules: z.array(z.object({
@@ -59,7 +50,6 @@ const policySchema = z.object({
     risk: z.enum(["safe", "read", "write", "dangerous"]).optional(),
     decision: z.enum(["allow", "ask", "deny"]),
   })).max(100),
-  unattended: z.boolean().optional(),
 });
 
 class HttpError extends Error {
@@ -93,18 +83,8 @@ const ProviderSchema = z.object({
   apiKey: z.string().optional(),
   hasKey: z.boolean().optional(),
   enabled: z.boolean(),
-  pricing: z.object({ input: z.number().finite().min(0), output: z.number().finite().min(0) }).optional(),
-  contextWindow: z.number().int().min(1024).max(20_000_000).optional(),
-  modelContext: z.record(z.string().min(1).max(200), z.number().int().min(1024).max(20_000_000)).optional(),
+  pricing: z.object({ input: z.number().min(0), output: z.number().min(0) }).optional(),
 });
-
-/** GenerationParams: every field optional; null clears a field. */
-const generationSchema = z.object({
-  temperature: z.number().finite().min(0).max(2).optional(),
-  topP: z.number().finite().min(0).max(1).optional(),
-  reasoningEffort: z.enum(["minimal", "low", "medium", "high"]).optional(),
-  thinkingBudget: z.number().int().min(0).max(200_000).optional(),
-}).strict();
 /**
  * Providers are edited as name / base URL / key / models. A key typed in the
  * form arrives once as `apiKey`; it is encrypted into the vault (bound to the
@@ -115,12 +95,6 @@ async function storeProviderKeys(models: Array<z.infer<typeof ProviderSchema>>) 
   const out = [];
   for (const { apiKey, hasKey: _h, ...p } of models) {
     const next = { ...p, defaultModel: p.models?.[0] ?? p.defaultModel };
-    // Keep per-model context windows only for models still enabled.
-    if (next.modelContext) {
-      const on = new Set(p.models ?? []);
-      const kept = Object.fromEntries(Object.entries(next.modelContext).filter(([m]) => on.has(m)));
-      next.modelContext = Object.keys(kept).length ? kept : undefined;
-    }
     const key = apiKey?.trim();
     if (key) {
       let host = "";
@@ -135,30 +109,12 @@ async function storeProviderKeys(models: Array<z.infer<typeof ProviderSchema>>) 
   return out;
 }
 
-/**
- * Default API hosts for service providers, used to bind a pasted key when
- * no Base URL is set. Keyed by service kind first: the same provider can
- * live on different hosts per kind (Jina search is s.jina.ai, while its
- * embedding/rerank APIs are api.jina.ai — binding a search key to
- * api.jina.ai made it unresolvable for search).
- */
-const SERVICE_HOSTS: Record<string, Record<string, string>> = {
-  search: {
-    tavily: "api.tavily.com", serper: "google.serper.dev",
-    google: "www.googleapis.com", exa: "api.exa.ai", jina: "s.jina.ai",
-  },
-  embedding: {
-    openai: "api.openai.com", gemini: "generativelanguage.googleapis.com",
-    cohere: "api.cohere.com", voyage: "api.voyageai.com", jina: "api.jina.ai",
-  },
-  rerank: { jina: "api.jina.ai", cohere: "api.cohere.com", voyage: "api.voyageai.com" },
-  image: { openai: "api.openai.com" },
+/** Default API hosts for service providers, used to bind a pasted key when no Base URL is set. */
+const SERVICE_HOSTS: Record<string, string> = {
+  openai: "api.openai.com", gemini: "generativelanguage.googleapis.com", cohere: "api.cohere.com",
+  voyage: "api.voyageai.com", jina: "api.jina.ai", tavily: "api.tavily.com", serper: "google.serper.dev",
+  google: "www.googleapis.com", exa: "api.exa.ai",
 };
-
-/** Default host a pasted key for `kind`/`provider` binds to ("" = none known). */
-export function serviceHostFor(kind: string, provider: string): string {
-  return SERVICE_HOSTS[kind]?.[provider] ?? "";
-}
 
 /** Store a pasted token in the vault, bound to the URL's host; returns its reference name. */
 async function storeTokenFor(prefix: string, name: string, url: string, token: string): Promise<string> {
@@ -166,65 +122,6 @@ async function storeTokenFor(prefix: string, name: string, url: string, token: s
   const ref = `${prefix}-${name.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "") || "token"}`;
   await createSecret(ref, token, [host]);
   return ref;
-}
-
-/**
- * Every vault reference a settings object holds: provider keys, the four
- * service keys, and the legacy KB reranker key. Used to find secrets that
- * a settings save orphaned (provider/service removed).
- */
-export function collectSettingsKeyRefs(settings: unknown): Set<string> {
-  const refs = new Set<string>();
-  if (!settings || typeof settings !== "object") return refs;
-  const s = settings as Record<string, unknown>;
-  const add = (v: unknown) => { if (typeof v === "string" && v.trim()) refs.add(v.trim()); };
-  if (Array.isArray(s.models)) {
-    for (const p of s.models) if (p && typeof p === "object") add((p as Record<string, unknown>).keyRef);
-  }
-  for (const kind of ["search", "embedding", "rerank", "image"]) {
-    const svc = s[kind];
-    if (svc && typeof svc === "object") add((svc as Record<string, unknown>).keyRef);
-  }
-  const kb = s.kb;
-  if (kb && typeof kb === "object") add((kb as Record<string, unknown>).rerankerKeyRef);
-  return refs;
-}
-
-/**
- * Settings-owned secrets (the `provider-*` / `svc-*` refs this module
- * creates) that the old settings referenced and the new ones no longer do.
- * Conservative on purpose: a hand-named vault secret referenced from
- * settings is never auto-deleted, and nothing outside the old settings is
- * considered.
- */
-export function orphanedSettingsKeyRefs(oldSettings: unknown, newSettings: unknown): string[] {
-  const next = collectSettingsKeyRefs(newSettings);
-  return [...collectSettingsKeyRefs(oldSettings)]
-    .filter((ref) => /^(provider|svc)-/.test(ref) && !next.has(ref))
-    .sort();
-}
-
-/**
- * An agent's tool whitelist (agents.tools): empty/absent means every tool.
- * Mirrors agent.ts — builtins must be listed by name; MCP tools (the
- * exposed `mcp_<server>_<tool>` names and the builtin `mcp_call` gateway)
- * are allowed when listed by name or when "mcp" is listed.
- */
-export function toolAllowedForAgent(tools: unknown, tool: string): boolean {
-  const allowed = Array.isArray(tools) ? tools.filter((t): t is string => typeof t === "string" && !!t) : [];
-  if (!allowed.length) return true;
-  if (allowed.includes(tool)) return true;
-  return (tool === "mcp_call" || tool.startsWith("mcp_")) && allowed.includes("mcp");
-}
-
-/** ?limit=&offset= for list endpoints: default 200, limit capped at 500. */
-export function parsePageParams(limitRaw?: string, offsetRaw?: string): { limit: number; offset: number } {
-  const limit = Number(limitRaw);
-  const offset = Number(offsetRaw);
-  return {
-    limit: Number.isFinite(limit) && limit > 0 ? Math.min(500, Math.floor(limit)) : 200,
-    offset: Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0,
-  };
 }
 
 const CustomHttp = z.object({
@@ -259,7 +156,7 @@ const ImageSettings = z.object({
   size: z.string().max(20).optional(), custom: CustomHttp.optional(),
 });
 
-export const SettingsPatch = z.object({
+const SettingsPatch = z.object({
   models: z.array(ProviderSchema).max(50).optional(),
   defaultModel: z.string().max(260).optional(),
   permissionMode: mode.optional(),
@@ -276,23 +173,8 @@ export const SettingsPatch = z.object({
   memory: z.object({
     enabled: z.boolean(), topK: z.number().int().min(1).max(50),
     autoExtract: z.boolean(), autoSummarize: z.boolean(),
-    extractScope: z.enum(["auto", "global", "project"]).optional(),
   }).optional(),
-  files: z.object({ trashDays: z.number().int().min(0).max(365).optional() }).optional(),
-  spendCap: z.object({ daily: z.number().finite().min(0), monthly: z.number().finite().min(0), warningPct: z.number().finite().min(1).max(100).optional() }).optional(),
-  agent: z.object({
-    maxSteps: z.number().int().min(1).max(1000).optional(),
-    taskMaxSteps: z.number().int().min(1).max(1000).optional(),
-    subagentMaxSteps: z.number().int().min(1).max(200).optional(),
-    maxOutputTokens: z.number().int().min(256).max(200_000).optional(),
-    contextChars: z.number().int().min(0).max(8_000_000).optional(),
-    historyMessages: z.number().int().min(10).max(2000).optional(),
-    llmRetries: z.number().int().min(0).max(10).optional(),
-    continueOnDisconnect: z.boolean().optional(),
-    compactAt: z.number().finite().min(0.5).max(0.98).optional(),
-    generation: generationSchema.optional(),
-    rules: z.string().max(20_000).optional(),
-  }).optional(),
+  spendCap: z.object({ daily: z.number().min(0), monthly: z.number().min(0), warningPct: z.number().min(1).max(100).optional() }).optional(),
   locale: z.string().max(16).optional(),
   search: SearchSettings.optional(),
   embedding: EmbeddingSettings.optional(),
@@ -300,27 +182,15 @@ export const SettingsPatch = z.object({
   image: ImageSettings.optional(),
 }).strict();
 
-export const ProjectCreate = z.object({
+const ProjectCreate = z.object({
   name: z.string().min(1).max(200),
   instructions: z.string().max(50_000).default(""),
   defaultModel: z.string().max(260).default(""),
-  // "inherit" (default) = conversations in this project follow Settings.
-  defaultPermissionMode: modeOrInherit.default("inherit"),
+  defaultPermissionMode: mode.default("ask"),
   permission: policySchema.optional(),
-  kbConfig: z.object({
-    enabled: z.boolean().optional(),
-    global: z.boolean().optional(),
-    topK: z.number().int().min(1).max(50).optional(),
-    useReranker: z.boolean().optional(),
-    rerankerProvider: z.enum(["jina", "cohere", "voyage"]).optional(),
-    rerankerModel: z.string().max(200).optional(),
-    rerankerKeyRef: z.string().max(120).optional(),
-    chunkSize: z.number().int().min(100).max(8000).optional(),
-    chunkOverlap: z.number().int().min(0).max(2000).optional(),
-  }).nullable().optional(),
-  generation: generationSchema.optional(),
-  /** MCP connection ids unticked for this project (default: none, all on). */
-  mcpDisabled: z.array(z.string().uuid()).max(500).optional(),
+  kbConfig: z.record(z.unknown()).optional(),
+  /** Project file space: a sub-directory of the workspace (empty = shared). */
+  filesRoot: z.string().max(200).regex(/^[\w\-/]*$/, "letters, digits, -, _ and /").refine((v) => { try { projectRoot(v); return true; } catch { return false; } }, "invalid directory").optional(),
 });
 const ProjectUpdate = ProjectCreate.partial();
 
@@ -341,63 +211,17 @@ const AgentCreate = z.object({
   systemPrompt: z.string().max(50_000).optional(),
   tools: z.array(z.string().max(80)).max(200).default([]),
   enabled: z.boolean().default(true),
-  /** Permission for this agent's runs (tasks, schedules, A2A, group chat). */
-  permissionMode: modeOrInherit.default("inherit"),
-  /** Step budget for one run of this agent; null = Settings default. */
-  maxSteps: z.number().int().min(1).max(1000).nullable().optional(),
-  generation: generationSchema.optional(),
 });
-
-/** A project name made safe as a file name: no path separators, reserved
- *  or control characters, at most 100 characters. Empty when nothing is left. */
-export function zipBaseName(name: string): string {
-  return name
-    .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^\.+|\.+$/g, "")
-    .trim()
-    .slice(0, 100)
-    .trim();
-}
-
-/** attachment; filename="ascii fallback"; filename*=UTF-8''… (RFC 6266), so
- *  a Chinese or accented project name survives the download. */
-export function zipContentDisposition(base: string): string {
-  const ascii = base.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
-  const fallback = /[A-Za-z0-9]/.test(ascii) ? ascii : "project";
-  return `attachment; filename="${fallback}.zip"; filename*=UTF-8''${encodeURIComponent(`${base}.zip`).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)}`;
-}
 
 function json(c: Context, v: unknown) { return c.json(v as object); }
 
-/**
- * Origin the owner's browser uses, for the OAuth redirect_uri: PUBLIC_URL
- * when set, else the Origin of the (same-origin-checked) request that
- * starts the flow, else the forwarded/Host origin.
- */
-function oauthBase(c: Context): string {
-  const env = process.env.PUBLIC_URL?.trim().replace(/\/+$/, "");
-  if (env) return env;
-  const origin = c.req.header("origin");
-  if (origin && /^https?:\/\/[^/]+$/.test(origin)) return origin;
-  const url = new URL(c.req.url);
-  const proto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim() || url.protocol.replace(":", "");
-  const host = c.req.header("x-forwarded-host")?.split(",")[0]?.trim() || c.req.header("host") || url.host;
-  return `${proto}://${host}`;
-}
-
-async function refreshMcpTools(id: string): Promise<{ tools: string[]; url: string }> {
-  clearMCPToolCache();
+async function refreshMcpTools(id: string): Promise<{ tools: string[] }> {
   const found = await clientForId(id);
   if (!found) throw new HttpError(404, "Not found");
   try {
     const tools = (await found.client.listTools()).map((t) => t.name);
-    // Persist the URL that actually worked (the http client may have
-    // appended /mcp after a 404), so the stored connection is correct.
-    const url = found.client.effectiveUrl() || found.row.url;
-    await getDb().update(schema.mcpConnections).set({ tools, url }).where(eq(schema.mcpConnections.id, id));
-    return { tools, url };
+    await getDb().update(schema.mcpConnections).set({ tools }).where(eq(schema.mcpConnections.id, id));
+    return { tools };
   } finally {
     await found.client.close().catch(() => {});
   }
@@ -435,11 +259,6 @@ export function createApp() {
   if (env.webOrigins.length) {
     app.use("/api/*", cors({ credentials: true, origin: (o) => (env.webOrigins.includes(o) ? o : null) }));
   }
-  // Gzip/deflate for JSON + static assets (the bundle and long message
-  // lists were sent raw). Hono's compressible-type filter excludes
-  // text/event-stream, so SSE streaming is never buffered by compression;
-  // responses under the 1 KB threshold are left alone.
-  app.use("*", compress());
   app.use("/api/*", authMiddleware());
 
   app.get("/api/version", async (c) => c.json(await versionInfo(c.req.query("refresh") === "1")));
@@ -485,7 +304,7 @@ export function createApp() {
       if (k?.trim()) {
         let host = "";
         try { host = new URL(restSvc.baseUrl || restSvc.custom?.url?.replace(/\{\{[^}]*\}\}/g, "x") || "").hostname; } catch { /* fall back */ }
-        host ||= serviceHostFor(kind, restSvc.provider);
+        host ||= SERVICE_HOSTS[restSvc.provider] ?? "";
         if (!host) throw new HttpError(422, `${kind}: set a Base URL so the key can be bound to it.`);
         restSvc.keyRef = `svc-${kind}`;
         await createSecret(restSvc.keyRef as string, k.trim(), [host]);
@@ -493,116 +312,37 @@ export function createApp() {
       (patch as Record<string, unknown>)[kind] = restSvc;
     }
     // Merge; ownerAuth is preserved and cannot be set here.
-    const next: Record<string, unknown> = { ...current, ...patch, ownerAuth: current.ownerAuth };
-    // The picker saves a mode; a stored rule policy would otherwise keep
-    // overriding it silently, so a new mode without a policy drops the old one.
-    if (patch.permissionMode && !patch.permission) delete next.permission;
-    if (patch.agent) next.agent = { ...((current.agent as object) ?? {}), ...patch.agent };
+    const next = { ...current, ...patch, ownerAuth: current.ownerAuth };
     await db.update(schema.settingsTable).set({ data: next, updatedAt: new Date() }).where(eq(schema.settingsTable.id, "singleton"));
-    invalidateSettingsCache();
-    // A provider/service removed in this save leaves its vault secret
-    // behind; delete the settings-owned refs nothing references any more.
-    // Best-effort: the save already succeeded, so a cleanup failure only
-    // warns (the secret stays unreferenced, never usable from settings).
-    const orphaned = orphanedSettingsKeyRefs(current, next);
-    if (orphaned.length) {
-      try {
-        const byName = new Map((await listSecrets()).map((s) => [s.name, s.id]));
-        for (const ref of orphaned) {
-          const secretId = byName.get(ref);
-          if (secretId) await deleteSecret(secretId);
-        }
-      } catch (e) {
-        console.warn("[settings] orphaned secret cleanup failed:", (e as Error).message);
-      }
-    }
-    await db.insert(schema.auditLogs).values({ action: "settings.update", detail: { keys: Object.keys(patch), ...(orphaned.length ? { removedKeyRefs: orphaned } : {}) } });
+    await db.insert(schema.auditLogs).values({ action: "settings.update", detail: { keys: Object.keys(patch) } });
     return c.json({ ok: true });
   });
 
   // ---------- projects ----------
   app.get("/api/projects", async (c) => json(c, await getDb().select().from(schema.projects)));
-  app.get("/api/projects/:id", async (c) => {
-    const [row] = await getDb().select().from(schema.projects).where(eq(schema.projects.id, idParam(c)));
-    if (!row) throw new HttpError(404, "Not found");
-    return json(c, row);
-  });
   app.post("/api/projects", async (c) => {
     const b = await body(c, ProjectCreate);
-    // Every project gets its own folder in the workspace; the agent's file
-    // tools are scoped to it.
-    const id = crypto.randomUUID();
-    const filesRoot = projectFolderFor(b.name, id);
-    await mkdir(projectRoot(filesRoot), { recursive: true }).catch(() => {});
-    const [row] = await getDb().insert(schema.projects).values({ ...b, id, filesRoot, permission: b.permission ?? {} }).returning();
+    const [row] = await getDb().insert(schema.projects).values({ ...b, permission: b.permission ?? {} }).returning();
     return json(c, row);
   });
   app.put("/api/projects/:id", async (c) => {
     const id = idParam(c);
     const b = await body(c, ProjectUpdate);
     if (!Object.keys(b).length) throw new HttpError(422, "Nothing to update");
-    // Choosing a mode replaces any stored rule policy (else the mode is ignored).
-    const set = b.defaultPermissionMode && !b.permission ? { ...b, permission: {} } : b;
-    const [row] = await getDb().update(schema.projects).set(set).where(eq(schema.projects.id, id)).returning();
+    const [row] = await getDb().update(schema.projects).set(b).where(eq(schema.projects.id, id)).returning();
     if (!row) throw new HttpError(404, "Not found");
     return json(c, row);
   });
   app.delete("/api/projects/:id", async (c) => {
-    const id = idParam(c);
-    // Its files and folder go with it (locally and in object storage).
-    await purgeProjectFiles(id);
-    // And everything scoped to it: conversations (messages cascade via
-    // FK), knowledge-base documents/chunks (chunks also cascade from
-    // their document, but delete by project too so no chunk outlives the
-    // project), and project memories. None of these have an FK to
-    // projects, so without this they would linger as orphans.
-    await withTransaction(async (db) => {
-      // todos has no FK to conversations (restore safety), so clear the
-      // project's todo rows explicitly or they linger as orphans.
-      const convIds = (await db.select({ id: schema.conversations.id })
-        .from(schema.conversations).where(eq(schema.conversations.projectId, id))).map((r) => r.id);
-      if (convIds.length) {
-        await db.delete(schema.todos).where(inArray(schema.todos.conversationId, convIds));
-        // Conversation-scoped rows have no FK to conversations either.
-        await db.delete(schema.memories)
-          .where(and(eq(schema.memories.scope, "conversation"), inArray(schema.memories.conversationId, convIds)));
-        await db.delete(schema.approvals).where(inArray(schema.approvals.conversationId, convIds));
-        await db.delete(schema.agentRuns).where(inArray(schema.agentRuns.conversationId, convIds));
-        // Tasks keep their history (and schedules keep firing); only the
-        // pointer to the deleted conversation is cleared.
-        await db.update(schema.tasks).set({ conversationId: null })
-          .where(inArray(schema.tasks.conversationId, convIds));
-      }
-      await db.delete(schema.conversations).where(eq(schema.conversations.projectId, id));
-      // Agents survive the project, unscoped (projectId null) rather than
-      // pointing at a project that no longer exists.
-      await db.update(schema.agents).set({ projectId: null }).where(eq(schema.agents.projectId, id));
-      await db.delete(schema.kbChunks).where(eq(schema.kbChunks.projectId, id));
-      await db.delete(schema.kbDocuments).where(eq(schema.kbDocuments.projectId, id));
-      await db.delete(schema.memories).where(and(eq(schema.memories.scope, "project"), eq(schema.memories.projectId, id)));
-      await db.delete(schema.projects).where(eq(schema.projects.id, id));
-    });
+    await getDb().delete(schema.projects).where(eq(schema.projects.id, idParam(c)));
     return c.json({ ok: true });
   });
 
   // ---------- conversations / messages ----------
   app.get("/api/conversations", async (c) => {
-    // The list only needs a few columns; the rolling summary and policies
-    // can be large and are loaded with the conversation itself.
-    const t = schema.conversations;
-    // ?limit= (default 200, max 500) and ?offset= page through the list.
-    const { limit, offset } = parsePageParams(c.req.query("limit"), c.req.query("offset"));
-    const rows = await getDb().select({
-      id: t.id, title: t.title, model: t.model, projectId: t.projectId, agentId: t.agentId,
-      permissionMode: t.permissionMode, activeLeafId: t.activeLeafId, archived: t.archived, updatedAt: t.updatedAt, createdAt: t.createdAt,
-    }).from(t)
-      // Group-chat backing and subagent conversations are internal;
-      // filtered in SQL so they don't eat into the page.
-      .where(and(notLike(t.title, "group:%"), notLike(t.title, "Subagent: %")))
-      .orderBy(desc(t.updatedAt))
-      .limit(limit)
-      .offset(offset);
-    return json(c, rows);
+    const rows = await getDb().select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt));
+    // Group-chat backing conversations are internal.
+    return json(c, rows.filter((r) => !r.title.startsWith("group:")));
   });
   app.get("/api/conversations/:id", async (c) => {
     const [row] = await getDb().select().from(schema.conversations).where(eq(schema.conversations.id, idParam(c)));
@@ -615,18 +355,14 @@ export function createApp() {
       title: z.string().min(1).max(200).optional(),
       model: z.string().max(260).optional(),
       projectId: uuid.nullable().optional(),
-      permissionMode: modeOrInherit.optional(),
+      permissionMode: z.enum(["auto", "ask", "deny", "inherit"]).optional(),
       permission: policySchema.or(z.object({}).strict()).optional(),
-      generation: generationSchema.optional(),
     }));
-    const set = b.permissionMode && !b.permission ? { ...b, permission: {} } : b;
-    const [row] = await getDb().update(schema.conversations).set({ ...set, updatedAt: new Date() }).where(eq(schema.conversations.id, id)).returning();
+    const [row] = await getDb().update(schema.conversations).set({ ...b, updatedAt: new Date() }).where(eq(schema.conversations.id, id)).returning();
     if (!row) throw new HttpError(404, "Not found");
     return json(c, row);
   });
   app.delete("/api/conversations/:id", async (c) => {
-    // todos has no FK (restore safety); remove its row with the conversation.
-    await getDb().delete(schema.todos).where(eq(schema.todos.conversationId, idParam(c)));
     await getDb().delete(schema.conversations).where(eq(schema.conversations.id, idParam(c)));
     return c.json({ ok: true });
   });
@@ -653,7 +389,7 @@ export function createApp() {
       title: z.string().max(200).default("New conversation"),
       projectId: uuid.nullable().optional(),
       model: z.string().max(260).default(""),
-      permissionMode: modeOrInherit.optional(),
+      permissionMode: mode.optional(),
       permission: policySchema.optional(),
     }));
     const [row] = await getDb().insert(schema.conversations).values({
@@ -666,16 +402,10 @@ export function createApp() {
     }).returning();
     return json(c, row);
   });
-  /** ?since=<ISO time> returns only messages created at or after it, so the
-   *  chat can fetch what a turn added instead of the whole conversation. */
   app.get("/api/conversations/:id/messages", async (c) => {
-    const since = c.req.query("since");
-    const sinceDate = since ? new Date(since) : null;
-    if (sinceDate && Number.isNaN(+sinceDate)) throw new HttpError(400, "Invalid since");
-    const m = schema.messages;
-    const rows = await getDb().select().from(m)
-      .where(sinceDate ? and(eq(m.conversationId, idParam(c)), gte(m.createdAt, sinceDate)) : eq(m.conversationId, idParam(c)))
-      .orderBy(m.createdAt);
+    const rows = await getDb().select().from(schema.messages)
+      .where(eq(schema.messages.conversationId, idParam(c)))
+      .orderBy(schema.messages.createdAt);
     return json(c, rows);
   });
   app.post("/api/conversations/:id/messages", async (c) => {
@@ -697,78 +427,19 @@ export function createApp() {
 
   // ---------- files (object storage uploads + local workspace versions) ----------
   const fileKey = z.string().min(1).max(512).refine((k) => { try { assertObjectKey(k); return k.startsWith("files/"); } catch { return false; } }, "key must be a valid path under files/");
-  /** Keys a browser upload may use: files/ (stand-alone objects) or the
-   *  workspace/ key that presign/multipart handed out for a workspace path. */
-  const uploadKey = z.string().min(1).max(512).refine((k) => { try { assertObjectKey(k); return k.startsWith("files/") || k.startsWith("workspace/"); } catch { return false; } }, "invalid key");
-  /** ?projectId=<id> lists one project's files; without it, every file. */
-  const projectFilter = (c: Context) => {
-    const pid = c.req.query("projectId");
-    if (!pid) return undefined;
-    if (!uuid.safeParse(pid).success) throw new HttpError(400, "Invalid projectId");
-    return eq(schema.files.projectId, pid);
-  };
-  /** ?trash=1 lists the trash instead. Listing also brings the index in
-   *  step with the workspace (files added or removed outside OrbitMind). */
-  app.get("/api/files", async (c) => {
-    const f = projectFilter(c);
-    const pid = c.req.query("projectId");
-    if (pid) await reconcile(pid).catch((e) => console.warn("[files] reconcile failed:", (e as Error).message));
-    const trash = c.req.query("trash") === "1";
-    const rows = await getDb().select().from(schema.files)
-      .where(f ? and(eq(schema.files.deleted, trash), f) : eq(schema.files.deleted, trash))
-      .orderBy(trash ? desc(schema.files.deletedAt) : schema.files.name);
-    if (!trash) return json(c, rows);
-    const days = trashDays(await loadSettings().catch(() => null));
-    return json(c, rows.map((r) => ({ ...r, purgeAt: r.deletedAt ? new Date(r.deletedAt.getTime() + days * 86_400_000) : null })));
-  });
-  app.post("/api/files/:id/restore", async (c) => {
-    const [row] = await getDb().select().from(schema.files).where(eq(schema.files.id, idParam(c)));
-    if (!row) throw new HttpError(404, "Not found");
-    try { await restoreFile(row); } catch (e) { throw new HttpError(409, (e as Error).message); }
-    return c.json({ ok: true });
-  });
-  app.delete("/api/files/trash", async (c) => {
-    const pid = c.req.query("projectId");
-    if (pid && !uuid.safeParse(pid).success) throw new HttpError(400, "Invalid projectId");
-    return c.json({ ok: true, purged: await emptyTrash(pid ?? undefined) });
-  });
+  app.get("/api/files", async (c) => json(c, await getDb().select().from(schema.files).where(eq(schema.files.deleted, false))));
   app.post("/api/files/meta", async (c) => {
     const b = await body(c, z.object({
       name: z.string().min(1).max(500),
       mime: z.string().max(200).default("application/octet-stream"),
       size: z.number().int().min(0).max(5 * 1024 ** 4).default(0),
-      storageKey: uploadKey,
+      storageKey: fileKey,
       projectId: uuid.nullable().optional(),
-      /** Set when the upload went to a workspace path from presign/multipart. */
-      path: z.string().min(1).max(500).optional(),
     }));
-    if (!b.path && !b.storageKey.startsWith("files/")) throw new HttpError(422, "key must be under files/");
-    if (b.path) {
-      const projectId = b.projectId ?? null;
-      const row = await localFileScope(projectId, async () => {
-        const abs = await resolveInWorkspace(b.path!);
-        if (objectKeyFor(abs) !== b.storageKey) throw new HttpError(422, "storageKey does not match path");
-        const rel = toRel(abs);
-        const db = getDb();
-        const scopeWhere = and(eq(schema.files.name, rel), eq(schema.files.source, "local"), projectId ? eq(schema.files.projectId, projectId) : isNull(schema.files.projectId));
-        const [existing] = await db.select().from(schema.files).where(scopeWhere);
-        if (existing) {
-          const [r] = await db.update(schema.files).set({ size: b.size, mime: b.mime, deleted: false, deletedAt: null, updatedAt: new Date() }).where(eq(schema.files.id, existing.id)).returning();
-          return r;
-        }
-        const [r] = await db.insert(schema.files).values({ name: rel, storageKey: rel, source: "local", size: b.size, mime: b.mime, projectId }).returning();
-        return r;
-      });
-      return json(c, row);
-    }
-    const [row] = await getDb().insert(schema.files).values({ name: b.name, mime: b.mime, size: b.size, storageKey: b.storageKey, projectId: b.projectId ?? null, source: "object", version: 1 }).returning();
+    const [row] = await getDb().insert(schema.files).values({ ...b, source: "object", version: 1 }).returning();
     return json(c, row);
   });
-  app.get("/api/files/storage", async (c) => c.json({
-    objectStorage: hasObjectStorage(),
-    ...objectStorageStatus(),
-    trashDays: trashDays(await loadSettings().catch(() => null)),
-  }));
+  app.get("/api/files/storage", (c) => c.json({ objectStorage: hasObjectStorage() }));
   // Direct upload into the workspace volume, used when no object storage is configured.
   app.post("/api/files/upload", async (c) => {
     const name = (c.req.query("name") ?? "").split(/[\\/]/).pop()!.replace(/[^\w.\- ]+/g, "_").slice(-150);
@@ -781,51 +452,28 @@ export function createApp() {
     const rel = `uploads/${name}`;
     const row = await localFileScope(projectId, async () => {
       await recordFileVersion(rel);
-      await writeBytes(rel, bytes);
+      const abs = await resolveInWorkspace(rel);
+      await mkdir(dirname(abs), { recursive: true });
+      await writeFile(abs, bytes);
       const [r] = await getDb().update(schema.files)
-        .set({ size: bytes.length, mime, deleted: false, deletedAt: null, updatedAt: new Date() })
+        .set({ size: bytes.length, mime, deleted: false, updatedAt: new Date() })
         .where(and(eq(schema.files.name, rel), eq(schema.files.source, "local"), projectId ? eq(schema.files.projectId, projectId) : isNull(schema.files.projectId)))
         .returning();
       return r;
     });
     return json(c, row);
   });
-  /** Upload target for a file going into the workspace (object storage):
-   *  `uploads/<name>` in the project's folder. The current copy, if any, is
-   *  saved as a version first. */
-  const uploadTarget = async (name: string, projectId: string | null) => {
-    const clean = name.split(/[\\/]/).pop()!.replace(/[^\w.\- ]+/g, "_").slice(-150);
-    if (!clean || clean.startsWith(".")) throw new HttpError(422, "Invalid file name");
-    const path = `uploads/${clean}`;
-    const key = await localFileScope(projectId, async () => {
-      await recordFileVersion(path);
-      const abs = await resolveInWorkspace(path);
-      await rm(abs, { force: true }); // drop the cached old copy
-      return objectKeyFor(abs);
-    });
-    return { path, key };
-  };
-  const UploadTo = z.object({
-    key: fileKey.optional(),
-    name: z.string().min(1).max(500).optional(),
-    projectId: uuid.nullable().optional(),
-    mime: z.string().max(200).default("application/octet-stream"),
-  });
   app.post("/api/files/presign", async (c) => {
-    const b = await body(c, UploadTo);
-    const t = b.name ? await uploadTarget(b.name, b.projectId ?? null) : b.key ? { key: b.key, path: undefined } : null;
-    if (!t) throw new HttpError(422, "name or key required");
-    return c.json({ url: await presignPut(t.key, b.mime, 900), key: t.key, path: t.path });
+    const b = await body(c, z.object({ key: fileKey, mime: z.string().max(200).default("application/octet-stream") }));
+    return c.json({ url: await presignPut(b.key, b.mime, 900), key: b.key });
   });
   app.post("/api/files/multipart", async (c) => {
-    const b = await body(c, UploadTo.extend({ partCount: z.number().int().min(1).max(10_000) }));
-    const t = b.name ? await uploadTarget(b.name, b.projectId ?? null) : b.key ? { key: b.key, path: undefined } : null;
-    if (!t) throw new HttpError(422, "name or key required");
-    return json(c, { ...(await beginMultipartUpload(t.key, b.partCount, b.mime)), key: t.key, path: t.path });
+    const b = await body(c, z.object({ key: fileKey, partCount: z.number().int().min(1).max(10_000), mime: z.string().max(200).default("application/octet-stream") }));
+    return json(c, await beginMultipartUpload(b.key, b.partCount, b.mime));
   });
   app.post("/api/files/multipart/complete", async (c) => {
     const b = await body(c, z.object({
-      key: uploadKey,
+      key: fileKey,
       uploadId: z.string().min(1).max(1024),
       parts: z.array(z.object({ partNumber: z.number().int().min(1).max(10_000), etag: z.string().min(1).max(200) })).min(1).max(10_000),
     }));
@@ -833,7 +481,7 @@ export function createApp() {
     return c.json({ ok: true });
   });
   app.post("/api/files/multipart/abort", async (c) => {
-    const b = await body(c, z.object({ key: uploadKey, uploadId: z.string().min(1).max(1024) }));
+    const b = await body(c, z.object({ key: fileKey, uploadId: z.string().min(1).max(1024) }));
     await abortMultipartUpload(b.key, b.uploadId);
     return c.json({ ok: true });
   });
@@ -841,9 +489,14 @@ export function createApp() {
     const id = idParam(c);
     const [row] = await getDb().select().from(schema.files).where(eq(schema.files.id, id));
     if (!row) throw new HttpError(404, "Not found");
-    // Default: to the trash. ?permanent=1 (or a file already in the trash): gone for good.
-    if (c.req.query("permanent") === "1" || row.deleted) await purgeFile(row);
-    else await trashFile(row);
+    if (row.source === "local") {
+      const { handlers } = await import("./tools");
+      // Snapshot first, so the version history can bring it back.
+      await localFileScope(row.projectId, () => handlers.file_delete!({ path: row.name }, {}));
+    } else {
+      await deleteObject(row.storageKey).catch((e) => console.warn("[files] object delete failed:", (e as Error).message));
+      await getDb().update(schema.files).set({ deleted: true, updatedAt: new Date() }).where(eq(schema.files.id, id));
+    }
     return c.json({ ok: true });
   });
   app.get("/api/files/:id/download", async (c) => {
@@ -855,7 +508,7 @@ export function createApp() {
   const fileBytes = async (row: typeof schema.files.$inferSelect): Promise<Uint8Array> => {
     if (row.source === "local") {
       return localFileScope(row.projectId, async () =>
-        readBytes(row.storageKey).catch(() => { throw new HttpError(404, "File missing"); }));
+        new Uint8Array(await readFile(await resolveInWorkspace(row.storageKey)).catch(() => { throw new HttpError(404, "File missing"); })));
     }
     return new Uint8Array(await getObject(row.storageKey));
   };
@@ -889,8 +542,7 @@ export function createApp() {
   /** Download several files (default: all) as one zip. */
   app.get("/api/files/zip", async (c) => {
     const ids = (c.req.query("ids") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-    const pf = projectFilter(c);
-    let rows = await getDb().select().from(schema.files).where(pf ? and(eq(schema.files.deleted, false), pf) : eq(schema.files.deleted, false));
+    let rows = await getDb().select().from(schema.files).where(eq(schema.files.deleted, false));
     if (ids.length) rows = rows.filter((r) => ids.includes(r.id));
     if (!rows.length) throw new HttpError(404, "No files");
     const entries: Record<string, Uint8Array> = {};
@@ -901,16 +553,11 @@ export function createApp() {
     }
     const { zipSync } = await import("fflate");
     const zipped = zipSync(entries, { level: 6 });
-    // Named after the project the files belong to; outside a project, the old name.
-    const pid = c.req.query("projectId");
-    const [project] = pid
-      ? await getDb().select({ name: schema.projects.name }).from(schema.projects).where(eq(schema.projects.id, pid))
-      : [];
-    const base = project ? zipBaseName(project.name) : "";
+    const stamp = new Date().toISOString().slice(0, 10);
     return new Response(zipped as Uint8Array<ArrayBuffer>, {
       headers: {
         "content-type": "application/zip",
-        "content-disposition": zipContentDisposition(base || `orbitmind-files-${new Date().toISOString().slice(0, 10)}`),
+        "content-disposition": `attachment; filename="orbitmind-files-${stamp}.zip"`,
         "cache-control": "no-store",
       },
     });
@@ -986,54 +633,24 @@ export function createApp() {
   app.get("/api/skills", async (c) => json(c, (await getDb().select().from(schema.skillsTable)).map((r) => r.data)));
   app.put("/api/skills/:name", async (c) => {
     const name = c.req.param("name");
-    if (!isValidSkillName(name)) throw new HttpError(400, "Invalid skill name (1-64 letters, digits, _ . -)");
+    if (!/^[\w.-]{1,64}$/.test(name)) throw new HttpError(400, "Invalid skill name");
     const b = await body(c, z.object({
       description: z.string().max(2000).default(""),
       content: z.string().max(200_000).default(""),
       files: z.array(z.string().max(500)).max(200).default([]),
     }).passthrough());
-    await saveSkill(name, b.description, b.content, b.files);
+    const data = { name, description: b.description, content: b.content, files: b.files };
+    await getDb().insert(schema.skillsTable).values({ name, data, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: schema.skillsTable.name, set: { data, updatedAt: new Date() } });
     return c.json({ ok: true });
-  });
-  /** Add a skill from a pasted SKILL.md, or from a URL that serves one.
-   *  Name and description come from its frontmatter (or first heading). */
-  app.post("/api/skills/import", async (c) => {
-    const b = await body(c, z.object({
-      markdown: z.string().max(200_000).optional(),
-      url: z.string().url().max(2000).optional(),
-      name: z.string().max(200).optional(),
-    }).refine((x) => !!(x.markdown?.trim() || x.url?.trim()), "Paste the SKILL.md or give a URL"));
-    let markdown = b.markdown ?? "";
-    let fallback = "";
-    if (!markdown.trim() && b.url) {
-      const url = rawSkillUrl(b.url);
-      let res;
-      try {
-        res = await safeFetch(url, { headers: { accept: "text/markdown, text/plain, */*" }, maxBytes: 200_000, timeoutMs: 20_000 });
-      } catch (e) {
-        throw new HttpError(422, `Could not fetch ${url}: ${(e as Error).message}`);
-      }
-      if (res.status < 200 || res.status >= 300) throw new HttpError(422, `Could not fetch ${url}: HTTP ${res.status}`);
-      if (res.truncated) throw new HttpError(422, "The file is larger than 200 KB.");
-      if (/<html[\s>]/i.test(res.text.slice(0, 2000))) throw new HttpError(422, `${url} returned a web page, not a Markdown file. Use the file's raw URL.`);
-      markdown = res.text;
-      fallback = nameFromUrl(url);
-    }
-    const parsed = parseSkillMarkdown(markdown, fallback);
-    const name = b.name?.trim() ? slugifySkillName(b.name) : parsed.name;
-    if (!isValidSkillName(name)) throw new HttpError(422, "Could not tell the skill's name: add `name:` frontmatter or a # heading.");
-    const [existing] = await getDb().select().from(schema.skillsTable).where(eq(schema.skillsTable.name, name));
-    await saveSkill(name, parsed.description, parsed.content, ((existing?.data as { files?: string[] })?.files) ?? []);
-    return c.json({ ok: true, name, description: parsed.description, replaced: !!existing });
   });
   app.delete("/api/skills/:name", async (c) => {
     await getDb().delete(schema.skillsTable).where(eq(schema.skillsTable.name, c.req.param("name")));
-    invalidateSkillsCache();
     return c.json({ ok: true });
   });
 
   // ---------- MCP connections ----------
-  app.get("/api/mcp", async (c) => json(c, (await getDb().select().from(schema.mcpConnections)).map(publicRow)));
+  app.get("/api/mcp", async (c) => json(c, await getDb().select().from(schema.mcpConnections)));
   app.post("/api/mcp", async (c) => {
     const b = await body(c, z.object({
       name: z.string().min(1).max(64).regex(/^[\w .-]+$/),
@@ -1049,56 +666,7 @@ export function createApp() {
     const [row] = await getDb().insert(schema.mcpConnections).values({ ...rest, tools: [] }).returning();
     // Try to list its tools right away; a failure is shown on the card.
     const refreshed = await refreshMcpTools(row!.id).catch((e) => ({ error: (e as Error).message }));
-    // A 401 from a server we hold no token for means it wants OAuth: the UI
-    // then starts the sign-in flow.
-    const needsAuth = "error" in refreshed && /\b401\b/.test(refreshed.error) && !token?.trim();
-    return json(c, { ...publicRow(row!), ...(("error" in refreshed) ? { error: refreshed.error, needsAuth } : { tools: refreshed.tools, url: refreshed.url }) });
-  });
-  // ---------- MCP OAuth (authorization code + PKCE, see mcp/oauth.ts) ----------
-  app.post("/api/mcp/:id/oauth/start", async (c) => {
-    const b = await body(c, z.object({
-      clientId: z.string().max(500).optional(),
-      clientSecret: z.string().max(2000).optional(),
-    }).default({}));
-    const [row] = await getDb().select().from(schema.mcpConnections).where(eq(schema.mcpConnections.id, idParam(c)));
-    if (!row) throw new HttpError(404, "Not found");
-    const redirectUri = `${oauthBase(c)}/api/mcp/oauth/callback`;
-    try {
-      return c.json({ authorizeUrl: await startOAuth(row, redirectUri, b), redirectUri });
-    } catch (e) {
-      throw new HttpError(422, (e as Error).message);
-    }
-  });
-  // Public (see auth.ts): the browser arrives here from the authorization
-  // server; the single-use state is what ties it to a connection.
-  app.get("/api/mcp/oauth/callback", async (c) => {
-    const state = c.req.query("state") ?? "";
-    const back = (q: Record<string, string>) => c.redirect(`/mcp?${new URLSearchParams(q)}`, 302);
-    const err = c.req.query("error");
-    if (!state) return back({ oauth: "error", message: "Missing state." });
-    if (err) {
-      const row = await connectionForState(state);
-      if (row) await getDb().update(schema.mcpConnections)
-        .set({ oauth: { ...(row.oauth as object), pending: undefined } }).where(eq(schema.mcpConnections.id, row.id));
-      return back({ oauth: "error", message: `${err}${c.req.query("error_description") ? `: ${c.req.query("error_description")}` : ""}`.slice(0, 300) });
-    }
-    const code = c.req.query("code");
-    if (!code) return back({ oauth: "error", message: "Missing authorization code." });
-    try {
-      const row = await completeOAuth(state, code);
-      const refreshed = await refreshMcpTools(row.id).catch((e) => ({ error: (e as Error).message }));
-      return back({ oauth: "ok", name: row.name, ...("error" in refreshed ? { message: refreshed.error.slice(0, 300) } : {}) });
-    } catch (e) {
-      return back({ oauth: "error", message: (e as Error).message.slice(0, 300) });
-    }
-  });
-  app.post("/api/mcp/:id/oauth/disconnect", async (c) => {
-    const id = idParam(c);
-    await deleteOAuthSecrets(id);
-    const [row] = await getDb().update(schema.mcpConnections).set({ oauth: { enabled: false } }).where(eq(schema.mcpConnections.id, id)).returning();
-    if (!row) throw new HttpError(404, "Not found");
-    clearMCPToolCache();
-    return json(c, publicRow(row));
+    return json(c, { ...row, ...(("error" in refreshed) ? { error: refreshed.error } : { tools: refreshed.tools }) });
   });
   app.post("/api/mcp/:id/refresh", async (c) => {
     try {
@@ -1111,13 +679,10 @@ export function createApp() {
     const b = await body(c, z.object({ enabled: z.boolean().optional(), headers: z.record(z.string()).optional() }));
     const [row] = await getDb().update(schema.mcpConnections).set(b).where(eq(schema.mcpConnections.id, idParam(c))).returning();
     if (!row) throw new HttpError(404, "Not found");
-    clearMCPToolCache();
-    return json(c, publicRow(row));
+    return json(c, row);
   });
   app.delete("/api/mcp/:id", async (c) => {
-    await deleteOAuthSecrets(idParam(c));
     await getDb().delete(schema.mcpConnections).where(eq(schema.mcpConnections.id, idParam(c)));
-    clearMCPToolCache();
     return c.json({ ok: true });
   });
 
@@ -1228,13 +793,10 @@ export function createApp() {
     return json(c, row);
   });
   app.post("/api/tasks/:id/cancel", async (c) => {
-    const id = idParam(c);
     const rows = await getDb().update(schema.tasks).set({ status: "cancelled", finishedAt: new Date() })
-      .where(and(eq(schema.tasks.id, id), eq(schema.tasks.status, "queued"))).returning();
-    if (rows.length) return c.json({ ok: true });
-    // A running task is aborted here; its runner records it as cancelled.
-    if (abortTask(id)) return c.json({ ok: true, aborted: true });
-    throw new HttpError(409, "Only queued tasks, or tasks running on this server, can be cancelled");
+      .where(and(eq(schema.tasks.id, idParam(c)), eq(schema.tasks.status, "queued"))).returning();
+    if (!rows.length) throw new HttpError(409, "Only queued tasks can be cancelled");
+    return c.json({ ok: true });
   });
   app.get("/api/approvals", async (c) => {
     const kind = c.req.query("kind");
@@ -1277,8 +839,7 @@ export function createApp() {
     return json(c, row);
   });
   app.delete("/api/group-chats/:id", async (c) => {
-    // Also removes the agents' hidden backing conversations (groupchat.ts).
-    await deleteGroupChat(idParam(c));
+    await getDb().delete(schema.groupChats).where(eq(schema.groupChats.id, idParam(c)));
     return c.json({ ok: true });
   });
   app.get("/api/group-chats/:id/messages", async (c) =>
@@ -1359,40 +920,23 @@ export function createApp() {
     }));
     const settings = await loadSettings();
     const saved = settings?.models.find((p) => p.id && p.id === b.id);
+    const key = b.apiKey?.trim() || (saved?.keyRef ? await keyFor(saved.keyRef) : "");
     const type = providerApiType({ id: b.id ?? "", baseUrl: b.baseUrl });
     const defaults = { openai: "https://api.openai.com/v1", anthropic: "https://api.anthropic.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta" };
     const base = (b.baseUrl || defaults[type]).replace(/\/+$/, "");
-    // A key typed for this request may go to the base URL typed with it.
-    // The saved key is only released when the requested base URL's host is
-    // on the secret's domain allowlist (keyFor returns "" on mismatch), so
-    // pointing a saved provider at another host never leaks its key there.
-    const key = b.apiKey?.trim() || (saved?.keyRef ? await keyFor(saved.keyRef, base) : "");
     try {
       let ids: string[];
-      // Context windows the provider reports for its models, by id.
-      const contexts: Record<string, number> = {};
       if (type === "anthropic") {
-        const r = await providerFetch("Anthropic", `${base}/models?limit=1000`, { headers: { "x-api-key": key, "anthropic-version": "2023-06-01" }, timeoutMs: 20_000 }) as { data?: Array<Record<string, unknown> & { id: string }> };
+        const r = await providerFetch("Anthropic", `${base}/models?limit=1000`, { headers: { "x-api-key": key, "anthropic-version": "2023-06-01" }, timeoutMs: 20_000 }) as { data?: Array<{ id: string }> };
         ids = (r.data ?? []).map((m) => m.id);
-        for (const m of r.data ?? []) { const n = reportedContext(m); if (n) contexts[m.id] = n; }
       } else if (type === "gemini") {
-        const r = await providerFetch("Gemini", `${base}/models?pageSize=1000&key=${encodeURIComponent(key)}`, { timeoutMs: 20_000 }) as { models?: Array<{ name: string; supportedGenerationMethods?: string[]; inputTokenLimit?: number }> };
-        const list = (r.models ?? []).filter((m) => m.supportedGenerationMethods?.includes("generateContent") ?? true);
-        ids = list.map((m) => m.name.replace(/^models\//, ""));
-        for (const m of list) if (typeof m.inputTokenLimit === "number" && m.inputTokenLimit >= 1024) contexts[m.name.replace(/^models\//, "")] = Math.floor(m.inputTokenLimit);
+        const r = await providerFetch("Gemini", `${base}/models?pageSize=1000&key=${encodeURIComponent(key)}`, { timeoutMs: 20_000 }) as { models?: Array<{ name: string; supportedGenerationMethods?: string[] }> };
+        ids = (r.models ?? []).filter((m) => m.supportedGenerationMethods?.includes("generateContent") ?? true).map((m) => m.name.replace(/^models\//, ""));
       } else {
-        const r = await providerFetch("Provider", `${base}/models`, { headers: key ? { authorization: `Bearer ${key}` } : {}, timeoutMs: 20_000 }) as { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
-        const list = r.data ?? r.models ?? [];
-        ids = [];
-        for (const m of list) {
-          const id = (typeof m.id === "string" && m.id) || (typeof m.name === "string" && m.name) || "";
-          if (!id) continue;
-          ids.push(id);
-          const n = reportedContext(m);
-          if (n) contexts[id] = n;
-        }
+        const r = await providerFetch("Provider", `${base}/models`, { headers: key ? { authorization: `Bearer ${key}` } : {}, timeoutMs: 20_000 }) as { data?: Array<{ id: string }>; models?: Array<{ id?: string; name?: string }> };
+        ids = (r.data ?? r.models ?? []).map((m) => ("id" in m && m.id) || (m as { name?: string }).name || "").filter(Boolean);
       }
-      return c.json({ ok: true, models: [...new Set(ids)].sort(), contexts });
+      return c.json({ ok: true, models: [...new Set(ids)].sort() });
     } catch (e) {
       return c.json({ ok: false, error: (e as Error).message.replace(key || "\u0000", "***") }, 200);
     }
@@ -1459,10 +1003,8 @@ export function createApp() {
 
   // ---------- usage ----------
   app.get("/api/usage", async (c) => {
-    const [summary, caps] = await Promise.all([
-      getUsageSummary(c.req.query("month")),
-      checkSpendCaps(),
-    ]);
+    const summary = await getUsageSummary(c.req.query("month"));
+    const caps = await checkSpendCaps();
     return c.json({ summary, caps });
   });
 
@@ -1490,12 +1032,7 @@ export function createApp() {
   app.post("/api/backups", async (c) => json(c, await createBackup()));
   app.post("/api/backups/restore", async (c) => {
     const b = await body(c, z.object({ storageKey: z.string().min(1).max(512) }));
-    const restored = await restoreBackup(b.storageKey);
-    // The restore replaced settings/skills/MCP rows wholesale.
-    invalidateSettingsCache();
-    invalidateSkillsCache();
-    clearMCPToolCache();
-    return json(c, { ok: true, ...restored });
+    return json(c, { ok: true, ...(await restoreBackup(b.storageKey)) });
   });
 
   // ---------- chat (streaming) ----------
@@ -1509,103 +1046,47 @@ export function createApp() {
     agentId: uuid.optional(),
     model: z.string().max(260).optional(),
     providerId: z.string().max(64).optional(),
-    /** Omitted: agent setting, then Settings → agent.maxSteps. */
-    maxSteps: z.number().int().min(1).max(MAX_STEPS_CAP).optional(),
+    maxSteps: z.number().int().min(1).max(50).optional(),
   }).refine((v) => !v.regenerate || !!v.parentId, { message: "regenerate needs parentId" });
 
-  /** Pipe a live run to an SSE response until it ends or the client leaves. */
-  const followRun = (c: Context, run: LiveRun, prefix: unknown[], abortOnLeave: boolean) =>
-    streamSSE(c, async (stream) => {
+  /** Server-Sent Events: start, step, text/reasoning deltas, tool_call,
+   *  tool_result, interaction (approval / question / python job), usage,
+   *  message, done | error. Closing the connection aborts the run. */
+  app.post("/api/chat/stream", async (c) => {
+    const b = await body(c, ChatStream);
+    const [conv] = await getDb().select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.id, b.conversationId));
+    if (!conv) throw new HttpError(404, "Conversation not found");
+    const { runAgentTurn } = await import("./agent");
+    return streamSSE(c, async (stream) => {
+      const ac = new AbortController();
+      stream.onAbort(() => ac.abort());
       let queue = Promise.resolve();
       const send = (data: unknown) => {
         queue = queue.then(() => stream.writeSSE({ data: JSON.stringify(data) })).catch(() => {});
         return queue;
       };
-      let finish!: () => void;
-      const ended = new Promise<void>((r) => { finish = r; });
-      const listener = (e: unknown) => { if ((e as { type?: string }).type === "end") finish(); else void send(e); };
-      // Snapshot and subscribe in the same tick so no event falls in between.
-      for (const e of [...prefix, ...snapshot(run)]) void send(e);
-      run.listeners.add(listener);
-      stream.onAbort(() => {
-        run.listeners.delete(listener);
-        // Closing the tab only detaches, unless the owner turned that off.
-        if (abortOnLeave) run.controller.abort();
-        finish();
-      });
       const keepAlive = setInterval(() => { void stream.write(": ping\n\n").catch(() => {}); }, 15_000);
       try {
-        await Promise.race([ended, run.done]);
+        await runAgentTurn({
+          conversationId: b.conversationId,
+          userInput: b.regenerate ? undefined : b.prompt,
+          parentId: b.parentId,
+          regenerate: b.regenerate,
+          agentId: b.agentId,
+          model: b.model,
+          providerId: b.providerId,
+          maxSteps: b.maxSteps ?? 12,
+          signal: ac.signal,
+          onEvent: (e) => { void send(e); },
+        });
+      } catch (e) {
+        await send({ type: "error", message: (e as Error).message });
       } finally {
         clearInterval(keepAlive);
-        run.listeners.delete(listener);
         await queue;
       }
     });
-
-  /** Server-Sent Events: start, step, text/reasoning deltas, tool_call,
-   *  tool_result, interaction (approval / question / python job), usage,
-   *  message, done | error. The run belongs to the server: disconnecting
-   *  detaches (re-attach with GET /api/chat/stream/:id) unless Settings →
-   *  agent.continueOnDisconnect is off; POST /api/chat/stop/:id aborts it. */
-  app.post("/api/chat/stream", async (c) => {
-    const b = await body(c, ChatStream);
-    // Independent checks in parallel (settings usually from cache): they
-    // used to stack three sequential round trips before the run started.
-    const [[conv], remote, settings] = await Promise.all([
-      getDb().select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.id, b.conversationId)),
-      getRun(b.conversationId) ? Promise.resolve(true) : remoteRunning(b.conversationId),
-      loadSettings(),
-    ]);
-    if (!conv) throw new HttpError(404, "Conversation not found");
-    if (remote) throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
-    const { runAgentTurn, agentLimits } = await import("./agent");
-    const keepGoing = agentLimits(settings).continueOnDisconnect;
-    const run = await startRun(b.conversationId, async (signal, emit) => {
-      await runAgentTurn({
-        conversationId: b.conversationId,
-        userInput: b.regenerate ? undefined : b.prompt,
-        parentId: b.parentId,
-        regenerate: b.regenerate,
-        agentId: b.agentId,
-        model: b.model,
-        providerId: b.providerId,
-        maxSteps: b.maxSteps,
-        kind: "chat",
-        signal,
-        onEvent: emit,
-      });
-    });
-    if (!run) throw new HttpError(409, "This conversation is already running.");
-    return followRun(c, run, [], !keepGoing);
   });
-
-  /** Runs in progress (the chat list shows them; a reopened chat re-attaches). */
-  app.get("/api/chat/active", async (c) => c.json(await activeRuns()));
-
-  /** Re-attach to a run in progress: replays the step being worked on, then
-   *  follows live. Ends at once with {type:"idle"} when nothing is running. */
-  app.get("/api/chat/stream/:id", async (c) => {
-    const id = idParam(c);
-    const run = getRun(id);
-    if (!run) {
-      // Owned by another instance: follow it through the database.
-      if (await remoteRunning(id)) {
-        return streamSSE(c, async (stream) => {
-          const ac = new AbortController();
-          stream.onAbort(() => ac.abort());
-          const send = (e: unknown) => stream.writeSSE({ data: JSON.stringify(e) }).catch(() => {});
-          await send({ type: "attached", remote: true });
-          await followRemote(id, send, ac.signal);
-          await send({ type: "remote_end" });
-        });
-      }
-      return streamSSE(c, async (stream) => { await stream.writeSSE({ data: JSON.stringify({ type: "idle" }) }); });
-    }
-    return followRun(c, run, [{ type: "attached", startedAt: run.startedAt }], false);
-  });
-
-  app.post("/api/chat/stop/:id", async (c) => c.json({ ok: await stopRun(idParam(c)) }));
 
   // ---------- chat run (non-streaming agent loop entry) ----------
   app.post("/api/chat/run", async (c) => {
@@ -1617,7 +1098,7 @@ export function createApp() {
       agentId: uuid.optional(),
       model: z.string().max(260).optional(),
       providerId: z.string().max(64).optional(),
-      maxSteps: z.number().int().min(1).max(MAX_STEPS_CAP).optional(),
+      maxSteps: z.number().int().min(1).max(50).optional(),
       // Direct tool invocation (no LLM). Permission comes from the
       // conversation/project/global policy, never from the request.
       tool: z.string().max(80).optional(),
@@ -1626,92 +1107,42 @@ export function createApp() {
     const db = getDb();
     const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, b.conversationId));
     if (!conv) throw new HttpError(404, "Conversation not found");
-    // One run per conversation, on any instance. Both paths below claim
-    // the conversation through startRun (an atomic insert/takeover on
-    // agent_runs) rather than check-then-act: a bare "is it running?"
-    // check races a run starting on another instance between the check
-    // and the tool call.
 
     if (b.tool) {
-      // The agent layer counts here exactly as in an agent turn: the
-      // agent named in the request, else the conversation's agent, adds
-      // its permission mode and its tool whitelist.
-      const agentId = b.agentId ?? conv.agentId ?? undefined;
-      const [agent] = agentId ? await db.select().from(schema.agents).where(eq(schema.agents.id, agentId)) : [];
-      if (agentId && !agent) throw new HttpError(404, "Agent not found");
-      if (agent && !agent.enabled) throw new HttpError(403, "Agent is disabled");
-      if (agent && !toolAllowedForAgent(agent.tools, b.tool)) {
-        throw new HttpError(403, `Tool "${b.tool}" is not in agent "${agent.name}"'s allowed tools.`);
-      }
       const [project] = conv.projectId ? await db.select().from(schema.projects).where(eq(schema.projects.id, conv.projectId)) : [];
       const settings = await loadSettings();
-      let toolResult: Awaited<ReturnType<typeof runTool>> | undefined;
-      let toolFailure: Error | undefined;
-      const toolRun = await startRun(b.conversationId, async (signal) => {
-        const ctx: ToolContext = {
-          policy: policyFor(
-            { permission: conv.permission, mode: Object.keys((conv.permission as object) ?? {}).length ? null : conv.permissionMode },
-            agent ? { mode: agent.permissionMode } : null,
-            project ? { permission: project.permission, mode: project.defaultPermissionMode } : null,
-            settings ? { permission: settings.permission, mode: settings.permissionMode } : null,
-          ),
-          projectId: conv.projectId,
-          conversationId: conv.id,
-          agentId: agent?.id ?? null,
-          signal: AbortSignal.any([signal, c.req.raw.signal]),
-          emitApproval: async (toolName, input) =>
-            (await requestApproval({ toolName, input, conversationId: conv.id, agentId: agent?.id ?? null, timeoutMs: 5 * 60_000, signal: AbortSignal.any([signal, c.req.raw.signal]) })) === "approved",
-        };
-        try {
-          toolResult = await runTool(b.tool!, b.input ?? {}, ctx);
-        } catch (e) {
-          toolFailure = e as Error;
-          throw e;
-        }
-      });
-      if (!toolRun) {
-        throw new HttpError(409, "This conversation is already running. Stop it or wait for it to finish.");
-      }
-      await toolRun.done;
-      if (toolFailure) throw toolFailure;
-      return json(c, toolResult);
+      const ctx: ToolContext = {
+        policy: policyFor(
+          { permission: conv.permission, mode: conv.permissionMode },
+          project ? { permission: project.permission, mode: project.defaultPermissionMode } : null,
+          settings ? { permission: settings.permission, mode: settings.permissionMode } : null,
+        ),
+        projectId: conv.projectId,
+        conversationId: conv.id,
+        emitApproval: async (toolName, input) =>
+          (await requestApproval({ toolName, input, conversationId: conv.id, timeoutMs: 5 * 60_000, signal: c.req.raw.signal })) === "approved",
+      };
+      return json(c, await runTool(b.tool, b.input ?? {}, ctx));
     }
 
     const { runAgentTurn } = await import("./agent");
-    // Claim the conversation through startRun (the streaming endpoint's
-    // mechanism) so this run is visible, stoppable and exclusive across
-    // instances, then wait for it here and answer with its result.
-    let result: Awaited<ReturnType<typeof runAgentTurn>> | undefined;
-    let failure: Error | undefined;
-    const run = await startRun(b.conversationId, async (signal, emit) => {
-      try {
-        result = await runAgentTurn({
-          conversationId: b.conversationId,
-          userInput: b.regenerate ? undefined : b.prompt,
-          parentId: b.parentId,
-          regenerate: b.regenerate,
-          agentId: b.agentId,
-          model: b.model,
-          providerId: b.providerId,
-          maxSteps: b.maxSteps,
-          kind: "chat",
-          // Stop endpoint or client disconnect, whichever comes first
-          // (disconnect aborted this endpoint before startRun too).
-          signal: AbortSignal.any([signal, c.req.raw.signal]),
-          onEvent: emit,
-        });
-      } catch (e) {
-        failure = e as Error;
-        throw e;
-      }
-    });
-    if (!run) throw new HttpError(409, "This conversation is already running.");
-    await run.done;
-    if (failure) {
+    try {
+      const result = await runAgentTurn({
+        conversationId: b.conversationId,
+        userInput: b.regenerate ? undefined : b.prompt,
+        parentId: b.parentId,
+        regenerate: b.regenerate,
+        agentId: b.agentId,
+        model: b.model,
+        providerId: b.providerId,
+        maxSteps: b.maxSteps ?? 12,
+        signal: c.req.raw.signal,
+      });
+      return json(c, result);
+    } catch (e) {
       // Model/provider/config errors are actionable for the owner.
-      return c.json({ error: failure.message }, 502);
+      return c.json({ error: (e as Error).message }, 502);
     }
-    return json(c, result);
   });
 
   // ---------- static frontend (single-container mode) ----------

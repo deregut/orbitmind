@@ -9,8 +9,7 @@ import { Badge } from "../components/ui/badge";
 import { Modal } from "../components/ui/modal";
 import { BUILTIN_TOOLS } from "@orbitmind/shared";
 
-interface McpOAuth { enabled: boolean; flow?: "oauth" | "token"; authorized: boolean; expiresAt?: number }
-interface Mcp { id: string; name: string; transport: string; url: string; enabled: boolean; tools: string[]; error?: string; needsAuth?: boolean; oauth?: McpOAuth }
+interface Mcp { id: string; name: string; transport: string; url: string; enabled: boolean; tools: string[]; error?: string }
 interface Toolbox { id: string; name: string; enabled: boolean; toolNames: string[]; path: string; hasToken: boolean }
 
 export function McpPage() {
@@ -22,49 +21,12 @@ export function McpPage() {
   const [boxForm, setBoxForm] = useState<{ name: string; toolNames: string[] }>({ name: "", toolNames: [] });
   const [token, setToken] = useState<{ path: string; token: string } | null>(null);
   const [msg, setMsg] = useState("");
-  const [note, setNote] = useState("");
-  /** Connection waiting for a manually registered OAuth client. */
-  const [clientFor, setClientFor] = useState<Mcp | null>(null);
-  const [clientForm, setClientForm] = useState({ clientId: "", clientSecret: "" });
 
   const load = () => {
     api.get<Mcp[]>("/api/mcp").then(setList).catch(() => {});
     api.get<Toolbox[]>("/api/mcp-toolboxes").then(setBoxes).catch(() => {});
   };
-  useEffect(() => {
-    load();
-    // Back from an OAuth sign-in (server redirects to /mcp?oauth=…).
-    const q = new URLSearchParams(window.location.search);
-    const result = q.get("oauth");
-    if (result) {
-      if (result === "ok") {
-        setNote(t("mcp.oauthDone", { name: q.get("name") ?? "" }));
-        if (q.get("message")) setMsg(q.get("message")!);
-      } else {
-        setMsg(`${t("mcp.oauthFailed")}: ${q.get("message") ?? ""}`);
-      }
-      window.history.replaceState(null, "", window.location.pathname);
-    }
-  }, []);
-
-  /** Send the browser to the server's sign-in page; it comes back to /mcp. */
-  const signIn = async (m: Mcp, client?: { clientId: string; clientSecret: string }) => {
-    setMsg(""); setNote("");
-    try {
-      const r = await api.post<{ authorizeUrl: string }>(`/api/mcp/${m.id}/oauth/start`, {
-        clientId: client?.clientId || undefined, clientSecret: client?.clientSecret || undefined,
-      });
-      window.location.href = r.authorizeUrl;
-    } catch (e) {
-      const message = (e as Error).message;
-      if (/dynamic client registration/i.test(message)) { setClientFor(m); return; }
-      setMsg(`${m.name}: ${message}`);
-    }
-  };
-  const disconnect = async (m: Mcp) => {
-    await api.post(`/api/mcp/${m.id}/oauth/disconnect`);
-    load();
-  };
+  useEffect(() => { load(); }, []);
 
   const save = async () => {
     setMsg("");
@@ -73,12 +35,10 @@ export function McpPage() {
         name: form.name, transport: form.transport, url: form.url,
         token: form.token || undefined,
       });
+      if (r.error) setMsg(`${r.name}: ${r.error}`);
       setOpen(false);
       setForm({ name: "", transport: "http", url: "", token: "" });
       load();
-      // The server answered 401 and we hold no token: sign in with OAuth.
-      if (r.needsAuth) { await signIn(r); return; }
-      if (r.error) setMsg(`${r.name}: ${r.error}`);
     } catch (e) {
       setMsg((e as Error).message);
     }
@@ -107,7 +67,6 @@ export function McpPage() {
           <h1 className="text-xl font-semibold">{t("mcp.title")}</h1>
           <Button variant="accent" onClick={() => setOpen(true)}>+ {t("mcp.add")}</Button>
         </div>
-        {note && <p className="text-sm text-emerald-400 mb-2">{note}</p>}
         {msg && <p className="text-sm text-red-400 mb-2">{msg}</p>}
         <div className="space-y-2">
           {list.map((m) => (
@@ -119,16 +78,7 @@ export function McpPage() {
                 {m.tools.length > 0 && <div className="text-xs text-slate-500 truncate">{m.tools.join(", ")}</div>}
               </div>
               <Badge>{m.transport}</Badge>
-              {m.oauth?.flow === "oauth" && <Badge>{m.oauth.authorized ? t("mcp.oauthOn") : t("mcp.oauthOff")}</Badge>}
               <Badge>{t("files.tools", { n: m.tools.length })}</Badge>
-              {m.oauth?.flow !== "token" && (
-                <Button size="sm" variant="outline" onClick={() => signIn(m)}>
-                  {m.oauth?.authorized ? t("mcp.oauthReauth") : t("mcp.oauthSignIn")}
-                </Button>
-              )}
-              {m.oauth?.flow === "oauth" && m.oauth.authorized && (
-                <Button size="sm" variant="ghost" onClick={() => disconnect(m)}>{t("mcp.oauthDisconnect")}</Button>
-              )}
               <Button size="sm" variant="ghost" onClick={() => refresh(m)}>↻</Button>
               <Button size="sm" variant="outline" onClick={async () => { await api.put(`/api/mcp/${m.id}`, { enabled: !m.enabled }); load(); }}>
                 {m.enabled ? t("mcp.enabledOn") : t("mcp.enabledOff")}
@@ -186,16 +136,6 @@ export function McpPage() {
           <Input placeholder={t("mcp.url")} value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
           <Input type="password" autoComplete="off" placeholder={t("mcp.tokenPaste")} value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} />
           <Button variant="accent" className="w-full justify-center" onClick={save}>{t("mcp.connect")}</Button>
-        </div>
-      </Modal>
-
-      <Modal open={!!clientFor} onClose={() => setClientFor(null)} title={t("mcp.oauthClientTitle")}>
-        <div className="space-y-3">
-          <p className="text-xs text-slate-500">{t("mcp.oauthClientHint", { url: `${window.location.origin}/api/mcp/oauth/callback` })}</p>
-          <Input placeholder={t("mcp.oauthClientId")} value={clientForm.clientId} onChange={(e) => setClientForm({ ...clientForm, clientId: e.target.value })} />
-          <Input type="password" autoComplete="off" placeholder={t("mcp.oauthClientSecret")} value={clientForm.clientSecret} onChange={(e) => setClientForm({ ...clientForm, clientSecret: e.target.value })} />
-          <Button variant="accent" className="w-full justify-center" disabled={!clientForm.clientId.trim()}
-            onClick={() => { const m = clientFor!; setClientFor(null); void signIn(m, clientForm); }}>{t("mcp.oauthSignIn")}</Button>
         </div>
       </Modal>
 

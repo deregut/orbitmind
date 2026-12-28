@@ -15,7 +15,6 @@ export function ManagementPage() {
   const [secretForm, setSecretForm] = useState({ name: "", value: "", allowedDomains: "" });
   const [secrets, setSecrets] = useState<Secret[]>([]);
   const [msg, setMsg] = useState("");
-  const [warn, setWarn] = useState("");
   const [audit, setAudit] = useState<Array<{ id: string; action: string; detail: unknown; createdAt: string }>>([]);
 
   const loadSecrets = () => api.get<Secret[]>("/api/vault").then(setSecrets).catch(() => {});
@@ -29,13 +28,7 @@ export function ManagementPage() {
   const createBackup = async () => {
     setBusy(true);
     setMsg("");
-    setWarn("");
-    try {
-      const r = await api.post<{ objectsMissing?: number }>("/api/backups");
-      setBackups(await api.get<Backup[]>("/api/backups"));
-      // A backup with missing bodies is not a full backup: say so.
-      if (r.objectsMissing) setWarn(t("admin.backupMissing", { n: r.objectsMissing }));
-    }
+    try { await api.post("/api/backups"); setBackups(await api.get<Backup[]>("/api/backups")); }
     catch (e) { setMsg((e as Error).message); }
     finally { setBusy(false); }
   };
@@ -44,16 +37,7 @@ export function ManagementPage() {
     if (!window.confirm(t("admin.restoreConfirm"))) return;
     setBusy(true);
     setMsg("");
-    setWarn("");
-    try {
-      const r = await api.post<{ objectsMissing?: string[] }>("/api/backups/restore", { storageKey: key });
-      if (r.objectsMissing?.length) {
-        // Don't reload past the warning: some bodies did not come back.
-        setWarn(t("admin.restoreMissing", { n: r.objectsMissing.length }));
-      } else {
-        window.location.reload();
-      }
-    }
+    try { await api.post("/api/backups/restore", { storageKey: key }); window.location.reload(); }
     catch (e) { setMsg((e as Error).message); }
     finally { setBusy(false); }
   };
@@ -90,7 +74,6 @@ export function ManagementPage() {
         <div className="flex gap-2 mb-3">
           <Button variant="accent" onClick={createBackup} loading={busy}>{t("admin.backupNow")}</Button>
         </div>
-        {warn && <p className="text-sm text-amber-300 mb-3">{warn}</p>}
         <div className="space-y-2">
           {backups.map((b) => (
             <div key={b.key} className="flex items-center gap-3 text-sm">

@@ -32,20 +32,12 @@ export function runPython(code: string, timeoutSec = 30): Promise<PyResult> {
   });
 }
 
-/**
- * Poll for Python jobs the agent queued and run them (one tab at a time).
- * Every poll is a database query on the server, so poll every 5 s (a job
- * waits at most that long for a tab to pick it up) and not at all while
- * the tab is hidden — a background tab cannot run Pyodide usefully
- * anyway. Returning to the tab polls immediately.
- */
+/** Poll for Python jobs the agent queued and run them (one tab at a time). */
 export function startPythonRunner(): () => void {
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
   const running = new Set<string>();
   const tick = async () => {
     if (stopped) return;
-    if (document.hidden) return; // visibilitychange re-arms below
     try {
       const jobs = await api.get<Job[]>("/api/approvals?kind=client_exec");
       for (const job of jobs) {
@@ -63,18 +55,8 @@ export function startPythonRunner(): () => void {
         }
       }
     } catch { /* offline / signed out */ }
-    if (!stopped && !document.hidden) timer = setTimeout(tick, 5000);
+    if (!stopped) setTimeout(tick, 1500);
   };
-  const onVisible = () => {
-    if (stopped || document.hidden) return;
-    if (timer) clearTimeout(timer);
-    void tick();
-  };
-  document.addEventListener("visibilitychange", onVisible);
   void tick();
-  return () => {
-    stopped = true;
-    if (timer) clearTimeout(timer);
-    document.removeEventListener("visibilitychange", onVisible);
-  };
+  return () => { stopped = true; };
 }

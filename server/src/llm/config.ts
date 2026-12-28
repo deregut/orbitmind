@@ -1,7 +1,7 @@
 import type { ModelProviderConfig, Settings } from "@orbitmind/shared";
 import { getDb } from "../db/client";
 import { settingsTable } from "../db/schema";
-import { hostOfTarget, resolveSecret } from "../vault";
+import { resolveSecretInternal } from "../vault";
 
 /**
  * Unified model-provider configuration loader.
@@ -16,47 +16,10 @@ export interface ResolvedProvider {
   apiKey: string;
 }
 
-/**
- * Settings are read on every chat turn (several times: the stream endpoint,
- * the agent loop, spend-cap checks, embedding) and each read is a database
- * round trip — over the Neon HTTP driver that is a full HTTPS request.
- * Cache the singleton row briefly; every settings write in this process
- * invalidates it (see invalidateSettingsCache call sites), so a save takes
- * effect immediately here. Another instance may serve the previous value
- * for up to SETTINGS_CACHE_MS — acceptable for a single-owner app, and the
- * same trade-off the auth fingerprint cache already makes.
- */
-export const SETTINGS_CACHE_MS = 4_000;
-let settingsCache: { at: number; value: Settings | null } | null = null;
-let settingsInflight: { generation: number; promise: Promise<Settings | null> } | null = null;
-/** Bumped on invalidation so a load that started before a write cannot
- *  repopulate the cache with the pre-write value when it lands. */
-let settingsGeneration = 0;
-
-export function invalidateSettingsCache(): void {
-  settingsCache = null;
-  settingsGeneration++;
-}
-
 export async function loadSettings(): Promise<Settings | null> {
-  if (settingsCache && Date.now() - settingsCache.at < SETTINGS_CACHE_MS) {
-    // Clone so a caller mutating its copy cannot poison the cache.
-    return settingsCache.value ? structuredClone(settingsCache.value) : null;
-  }
-  if (!settingsInflight || settingsInflight.generation !== settingsGeneration) {
-    const generation = settingsGeneration;
-    const promise = (async () => {
-      const rows = await getDb().select().from(settingsTable).limit(1);
-      const value = rows.length === 0 ? null : (rows[0]!.data as Settings);
-      if (generation === settingsGeneration) settingsCache = { at: Date.now(), value };
-      return value;
-    })().finally(() => {
-      if (settingsInflight?.promise === promise) settingsInflight = null;
-    });
-    settingsInflight = { generation, promise };
-  }
-  const value = await settingsInflight.promise;
-  return value ? structuredClone(value) : null;
+  const rows = await getDb().select().from(settingsTable).limit(1);
+  if (rows.length === 0) return null;
+  return rows[0]!.data as Settings;
 }
 
 export async function loadProviders(settings?: Settings | null): Promise<ModelProviderConfig[]> {
@@ -65,32 +28,11 @@ export async function loadProviders(settings?: Settings | null): Promise<ModelPr
   return s.models.filter((p) => p.enabled);
 }
 
-/** A provider references a vault secret that could not be resolved for its
- *  endpoint host (secret missing, or the host is not on the secret's
- *  allowedDomains). Thrown instead of silently sending an empty key, which
- *  used to surface as an opaque provider 401 — or a long stall. */
-export class MissingProviderKeyError extends Error {
-  constructor(keyRef: string, host: string) {
-    super(
-      `API key "${keyRef}" could not be resolved for host "${host || "(unknown)"}": ` +
-      `the secret is missing or this host is not on its allowed domains. ` +
-      `Re-save the key for this provider in Settings (the key is bound to the provider's endpoint host), ` +
-      `or clear the key reference if this provider needs no key.`,
-    );
-    this.name = "MissingProviderKeyError";
-  }
-}
-
 export async function resolveProvider(providerId: string, settings?: Settings | null): Promise<ResolvedProvider | null> {
   if (!providerId) return null;
   const provider = (await loadProviders(settings)).find((p) => p.id === providerId);
   if (!provider) return null;
-  // Domain-bound: the key is only decrypted for the provider's effective
-  // endpoint host (its baseUrl, or the provider-type default below).
-  const host = hostOfTarget(providerTargetUrl(provider));
-  if (!provider.keyRef) return { provider, apiKey: "" };
-  const apiKey = host ? await resolveSecret(provider.keyRef, host) : null;
-  if (!apiKey) throw new MissingProviderKeyError(provider.keyRef, host ?? "");
+  const apiKey = provider.keyRef ? await resolveSecretInternal(provider.keyRef) : "";
   return { provider, apiKey };
 }
 
@@ -101,19 +43,6 @@ export function providerApiType(p: Pick<ModelProviderConfig, "type" | "baseUrl" 
   if (hint.includes("anthropic") || hint.includes("claude")) return "anthropic";
   if (hint.includes("generativelanguage") || hint.includes("gemini")) return "gemini";
   return "openai";
-}
-
-/** Default endpoint per API type, matching the adapters' own fallbacks. */
-export const PROVIDER_DEFAULT_BASE: Record<"openai" | "anthropic" | "gemini", string> = {
-  openai: "https://api.openai.com/v1",
-  anthropic: "https://api.anthropic.com",
-  gemini: "https://generativelanguage.googleapis.com/v1beta",
-};
-
-/** The URL requests for this provider actually go to: its configured
- *  baseUrl, else the default for its API type. Vault keys bind to this. */
-export function providerTargetUrl(p: Pick<ModelProviderConfig, "type" | "baseUrl" | "id">): string {
-  return p.baseUrl?.trim() || PROVIDER_DEFAULT_BASE[providerApiType(p)];
 }
 
 /** The provider's default model: first of its list, else the legacy field. */

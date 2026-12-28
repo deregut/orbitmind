@@ -1,12 +1,12 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Routes, Route, Navigate, NavLink, useNavigate, useLocation } from "react-router-dom";
-import { api, getAuthStatus, getSettings, setUnauthorizedHandler } from "./lib/client";
-import { t, applyLocale, LOCALE_CHANGE_EVENT } from "./lib/i18n";
+import { api, getAuthStatus, setUnauthorizedHandler } from "./lib/client";
+import { t } from "./lib/i18n";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { ChatPage } from "./pages/ChatPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
-import { ProjectFilesPage } from "./pages/ProjectsPage";
+import { FilesPage } from "./pages/FilesPage";
 import { KnowledgeBasePage } from "./pages/KnowledgeBasePage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { SkillsPage } from "./pages/SkillsPage";
@@ -23,6 +23,7 @@ const NAV = [
   { to: "/chat", key: "nav.chat" },
   { to: "/groups", key: "nav.groups" },
   { to: "/projects", key: "nav.projects" },
+  { to: "/files", key: "nav.files" },
   { to: "/kb", key: "nav.knowledge" },
   { to: "/memory", key: "nav.memory" },
   { to: "/skills", key: "nav.skills" },
@@ -38,19 +39,8 @@ export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [setup, setSetup] = useState<boolean | null>(null);
   const [navOpen, setNavOpen] = useState(false);
-  // Bumped when the locale changes so every t() string re-renders.
-  const [, setLocaleTick] = useState(0);
   const location = useLocation();
   useEffect(() => setNavOpen(false), [location.pathname]);
-  useEffect(() => {
-    const onLocale = () => setLocaleTick((n) => n + 1);
-    window.addEventListener(LOCALE_CHANGE_EVENT, onLocale);
-    return () => window.removeEventListener(LOCALE_CHANGE_EVENT, onLocale);
-  }, []);
-  // The persisted language setting drives the UI (unknown codes → English).
-  useEffect(() => {
-    if (authed) getSettings().then((s) => applyLocale(s?.locale)).catch(() => {});
-  }, [authed]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => setAuthed(false));
@@ -89,7 +79,7 @@ export default function App() {
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/chat/:id" element={<ChatPage />} />
           <Route path="/projects" element={<ProjectsPage />} />
-          <Route path="/projects/:id/files" element={<ProjectFilesPage />} />
+          <Route path="/files" element={<FilesPage />} />
           <Route path="/kb" element={<KnowledgeBasePage />} />
           <Route path="/memory" element={<MemoryPage />} />
           <Route path="/skills" element={<SkillsPage />} />

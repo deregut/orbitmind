@@ -16,44 +16,9 @@ export interface StorageConfig {
   bucket: string;
 }
 
-function s3Configured(): boolean {
-  return !!(process.env.S3_ENDPOINT && process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY);
-}
-
-/** Result of the startup check; null until it ran (serverless entry points
- *  that never run it trust the variables). */
-let probe: { ok: boolean; error?: string; at: string } | null = null;
-
-/**
- * Whether files live in object storage: the S3_* variables are set and the
- * bucket answered the startup check. Otherwise everything stays in
- * WORKSPACE_ROOT (/workspace).
- */
+/** Whether S3-compatible object storage is configured. Without it, uploads go to the workspace volume. */
 export function hasObjectStorage(): boolean {
-  return s3Configured() && probe?.ok !== false;
-}
-
-export function objectStorageStatus(): { configured: boolean; active: boolean; error?: string; checkedAt?: string } {
-  return { configured: s3Configured(), active: hasObjectStorage(), error: probe?.ok === false ? probe.error : undefined, checkedAt: probe?.at };
-}
-
-/** Write, read back and delete a small object. A failure is logged and
- *  files fall back to the workspace volume until the next restart. */
-export async function probeObjectStorage(): Promise<void> {
-  if (!s3Configured()) { probe = null; return; }
-  const key = `.orbitmind-probe/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const body = `orbitmind ${new Date().toISOString()}`;
-  try {
-    probe = { ok: true, at: new Date().toISOString() };
-    await putObject(key, body, "text/plain");
-    const back = new TextDecoder().decode(await getObject(key));
-    if (back !== body) throw new Error("read back different content");
-    await deleteObject(key);
-    console.log(`[storage] object storage OK (${process.env.S3_ENDPOINT}, bucket ${process.env.S3_BUCKET ?? "orbitmind"}); files are stored there`);
-  } catch (e) {
-    probe = { ok: false, error: (e as Error).message, at: new Date().toISOString() };
-    console.error(`[storage] S3_* is set but the bucket check failed (${(e as Error).message}); files stay in WORKSPACE_ROOT until this is fixed and the server restarts`);
-  }
+  return !!(process.env.S3_ENDPOINT && process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY);
 }
 
 export function getStorageConfig(): StorageConfig {
@@ -140,65 +105,6 @@ export async function deleteObject(key: string): Promise<void> {
   const client = newAwsClient();
   const res = await client.fetch(objectUrl(key), { method: "DELETE" });
   if (!res.ok) throw new Error(`S3 DELETE failed: ${res.status}`);
-}
-
-/** Whether an object exists (404 → false). */
-export async function headObject(key: string): Promise<boolean> {
-  if (!hasObjectStorage()) return fsp.stat(localObjectPath(key)).then(() => true, () => false);
-  const res = await newAwsClient().fetch(objectUrl(key), { method: "HEAD" });
-  if (res.status === 404) return false;
-  if (!res.ok) throw new Error(`S3 HEAD failed: ${res.status}`);
-  return true;
-}
-
-/** Keys under a prefix (ListObjectsV2, all pages, at most `max`).
- *  Without S3 the same listing is walked from .orbitmind-objects, so
- *  callers (e.g. backup pruning) behave identically on a workspace volume. */
-export async function listObjects(prefix: string, max = 10_000): Promise<string[]> {
-  if (!hasObjectStorage()) {
-    const segments = prefix.split("/").filter((seg) => seg !== "");
-    if (segments.some((seg) => seg === "." || seg === "..") || /[\x00-\x1f\\]/.test(prefix)) {
-      throw new Error("Invalid object key prefix");
-    }
-    const root = process.env.WORKSPACE_ROOT ?? "/workspace";
-    const base = nodePath.join(nodePath.resolve(root), LOCAL_OBJECTS_DIR, ...segments);
-    const keys: string[] = [];
-    async function walk(dir: string, rel: string): Promise<void> {
-      let entries;
-      try {
-        entries = await fsp.readdir(dir, { withFileTypes: true });
-      } catch {
-        return; // prefix directory does not exist yet
-      }
-      for (const e of entries) {
-        if (keys.length >= max) return;
-        const childRel = rel ? `${rel}/${e.name}` : e.name;
-        if (e.isDirectory()) await walk(nodePath.join(dir, e.name), childRel);
-        else if (e.isFile()) keys.push(childRel);
-      }
-    }
-    await walk(base, segments.join("/"));
-    return keys.sort().slice(0, max);
-  }
-  const cfg = getStorageConfig();
-  const client = newAwsClient();
-  const keys: string[] = [];
-  let token: string | null = null;
-  do {
-    const url = new URL(`${cfg.endpoint.replace(/\/$/, "")}/${encodeURIComponent(cfg.bucket)}`);
-    url.searchParams.set("list-type", "2");
-    url.searchParams.set("prefix", prefix);
-    if (token) url.searchParams.set("continuation-token", token);
-    const res = await client.fetch(url.toString(), { method: "GET" });
-    if (!res.ok) throw new Error(`S3 LIST failed: ${res.status}`);
-    const xml = await res.text();
-    for (const m of xml.matchAll(/<Key>([\s\S]*?)<\/Key>/g)) keys.push(decodeXml(m[1]!));
-    token = /<IsTruncated>true<\/IsTruncated>/.test(xml) ? decodeXml(xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/)?.[1] ?? "") || null : null;
-  } while (token && keys.length < max);
-  return keys.slice(0, max);
-}
-function decodeXml(s: string): string {
-  return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 }
 
 /** Presigned URL for direct browser upload (PUT). */

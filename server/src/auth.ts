@@ -1,6 +1,5 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
-import { getConnInfo } from "@hono/node-server/conninfo";
 import crypto from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import { z } from "zod";
@@ -130,43 +129,8 @@ export function isAllowedOrigin(c: Context): boolean {
 
 // ---------- login throttling ----------
 const failures = new Map<string, { count: number; until: number }>();
-
-/**
- * Throttle bucket for a login attempt. Forwarded headers are client-spoofable,
- * so they are only honoured when the operator opts in with TRUST_PROXY=true
- * (i.e. the server really sits behind a proxy that sets/strips them — without
- * that, an attacker could rotate X-Forwarded-For to dodge the throttle, or
- * frame another address). By default the bucket is the TCP remote address;
- * when that is unavailable (tests, non-Node runtimes) every attempt shares
- * the fixed "local" bucket, which throttles harder, never softer.
- */
-export function loginThrottleKey(input: {
-  trustProxy: boolean;
-  forwardedFor?: string | null;
-  realIp?: string | null;
-  remoteAddress?: string | null;
-}): string {
-  if (input.trustProxy) {
-    const fwd = input.forwardedFor?.split(",")[0]?.trim();
-    if (fwd) return fwd;
-    if (input.realIp?.trim()) return input.realIp.trim();
-  }
-  return input.remoteAddress?.trim() || "local";
-}
-
 function clientKey(c: Context): string {
-  let remoteAddress: string | undefined;
-  try {
-    remoteAddress = getConnInfo(c).remote.address;
-  } catch {
-    remoteAddress = undefined; // not running under @hono/node-server
-  }
-  return loginThrottleKey({
-    trustProxy: process.env.TRUST_PROXY === "true",
-    forwardedFor: c.req.header("x-forwarded-for"),
-    realIp: c.req.header("x-real-ip"),
-    remoteAddress,
-  });
+  return c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || c.req.header("x-real-ip") || "local";
 }
 function throttled(key: string): number {
   const f = failures.get(key);
@@ -206,9 +170,6 @@ function setSessionCookie(c: Context, token: string): void {
 const PUBLIC_PATHS = [
   /^\/api\/health$/,
   /^\/api\/auth\/(setup|login|logout|status)$/,
-  // OAuth redirect back from an MCP server's authorization server; guarded
-  // by the single-use, unguessable state (mcp/registry.ts completeOAuth).
-  /^\/api\/mcp\/oauth\/callback$/,
 ];
 
 /** Protects every /api route. The scheduler tick also accepts a bearer
@@ -317,7 +278,6 @@ export function authRoutes() {
       .returning({ id: settingsTable.id });
     if (inserted.length === 0) return c.json({ error: "Already set up." }, 409);
     invalidateAuthCache();
-    (await import("./llm/config")).invalidateSettingsCache();
     setSessionCookie(c, await issueToken(authFingerprint(auth)));
     return c.json({ ok: true });
   });
@@ -369,7 +329,6 @@ export function authRoutes() {
       .set({ data: { ...(rows[0]!.data as object), ownerAuth: next }, updatedAt: new Date() })
       .where(eq(settingsTable.id, "singleton"));
     invalidateAuthCache();
-    (await import("./llm/config")).invalidateSettingsCache();
     setSessionCookie(c, await issueToken(authFingerprint(next)));
     return c.json({ ok: true });
   });

@@ -1,5 +1,7 @@
 # ---- Stage 1: build ----
-FROM node:20-alpine AS build
+# Runs natively on the build machine for every target platform: the output is
+# plain JS + WASM, so nothing here needs emulating (QEMU arm64 crashed here).
+FROM --platform=$BUILDPLATFORM node:20-alpine AS build
 WORKDIR /app
 
 RUN corepack enable && corepack prepare pnpm@9.12.0 --activate
@@ -20,11 +22,10 @@ RUN pnpm --filter @orbitmind/shared build \
  && pnpm --filter @orbitmind/server build \
  && pnpm --filter @orbitmind/web build
 
-# Runtime needs only the external WASM modules: quickjs-emscripten (code_run
-# JavaScript) and pyodide (code_run Python).
+# Runtime needs only the one external module (quickjs-emscripten + its WASM).
 RUN mkdir -p /out/server && cd /out/server \
  && echo '{"type":"module","private":true}' > package.json \
- && npm install --omit=dev --no-audit --no-fund quickjs-emscripten@0.31.0 pyodide@0.27.2
+ && npm install --omit=dev --no-audit --no-fund quickjs-emscripten@0.31.0
 
 # ---- Stage 2: production runtime (single container) ----
 FROM node:20-alpine AS runtime

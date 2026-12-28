@@ -7,25 +7,11 @@ export async function streamPost<E = unknown>(
   onEvent: (e: E) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  return streamRequest(url, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } }, onEvent, signal);
-}
-
-/** GET + Server-Sent Events (re-attaching to a run in progress). */
-export async function streamGet<E = unknown>(url: string, onEvent: (e: E) => void, signal?: AbortSignal): Promise<void> {
-  return streamRequest(url, { method: "GET" }, onEvent, signal);
-}
-
-async function streamRequest<E>(
-  url: string,
-  init: { method: string; body?: string; headers?: Record<string, string> },
-  onEvent: (e: E) => void,
-  signal?: AbortSignal,
-): Promise<void> {
   const res = await fetch(url, {
-    method: init.method,
-    headers: { ...(init.headers ?? {}), accept: "text/event-stream" },
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "text/event-stream" },
     credentials: "same-origin",
-    body: init.body,
+    body: JSON.stringify(body),
     signal,
   });
   if (!res.ok) {
