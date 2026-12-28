@@ -1,4 +1,6 @@
 # ---- Stage 1: build ----
+# Pxxl builds one platform. No --platform=$BUILDPLATFORM here (main uses it for
+# the multi-arch release): it relies on BuildKit, and an empty value fails.
 FROM node:20-alpine AS build
 WORKDIR /app
 
