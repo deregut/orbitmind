@@ -37,7 +37,7 @@ import { trashFile, restoreFile, purgeFile, emptyTrash, reconcile, trashDays, pu
 import { getToolDefinitions } from "./tools";
 import { saveMemory, SCOPES } from "./memory";
 import { createMCPServer } from "./mcp/server";
-import { clientForId, clearMCPToolCache } from "./mcp/registry";
+import { clientForId, clearMCPToolCache, completeOAuth, connectionForState, deleteOAuthSecrets, publicRow, startOAuth } from "./mcp/registry";
 import { policyFor } from "./agent";
 import { startRun, getRun, stopRun, snapshot, activeRuns, remoteRunning, followRemote, type LiveRun } from "./runs";
 import { MAX_STEPS_CAP } from "@orbitmind/shared";
@@ -338,6 +338,22 @@ const AgentCreate = z.object({
 });
 
 function json(c: Context, v: unknown) { return c.json(v as object); }
+
+/**
+ * Origin the owner's browser uses, for the OAuth redirect_uri: PUBLIC_URL
+ * when set, else the Origin of the (same-origin-checked) request that
+ * starts the flow, else the forwarded/Host origin.
+ */
+function oauthBase(c: Context): string {
+  const env = process.env.PUBLIC_URL?.trim().replace(/\/+$/, "");
+  if (env) return env;
+  const origin = c.req.header("origin");
+  if (origin && /^https?:\/\/[^/]+$/.test(origin)) return origin;
+  const url = new URL(c.req.url);
+  const proto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim() || url.protocol.replace(":", "");
+  const host = c.req.header("x-forwarded-host")?.split(",")[0]?.trim() || c.req.header("host") || url.host;
+  return `${proto}://${host}`;
+}
 
 async function refreshMcpTools(id: string): Promise<{ tools: string[]; url: string }> {
   clearMCPToolCache();
@@ -952,7 +968,7 @@ export function createApp() {
   });
 
   // ---------- MCP connections ----------
-  app.get("/api/mcp", async (c) => json(c, await getDb().select().from(schema.mcpConnections)));
+  app.get("/api/mcp", async (c) => json(c, (await getDb().select().from(schema.mcpConnections)).map(publicRow)));
   app.post("/api/mcp", async (c) => {
     const b = await body(c, z.object({
       name: z.string().min(1).max(64).regex(/^[\w .-]+$/),
@@ -968,7 +984,56 @@ export function createApp() {
     const [row] = await getDb().insert(schema.mcpConnections).values({ ...rest, tools: [] }).returning();
     // Try to list its tools right away; a failure is shown on the card.
     const refreshed = await refreshMcpTools(row!.id).catch((e) => ({ error: (e as Error).message }));
-    return json(c, { ...row, ...(("error" in refreshed) ? { error: refreshed.error } : { tools: refreshed.tools, url: refreshed.url }) });
+    // A 401 from a server we hold no token for means it wants OAuth: the UI
+    // then starts the sign-in flow.
+    const needsAuth = "error" in refreshed && /\b401\b/.test(refreshed.error) && !token?.trim();
+    return json(c, { ...publicRow(row!), ...(("error" in refreshed) ? { error: refreshed.error, needsAuth } : { tools: refreshed.tools, url: refreshed.url }) });
+  });
+  // ---------- MCP OAuth (authorization code + PKCE, see mcp/oauth.ts) ----------
+  app.post("/api/mcp/:id/oauth/start", async (c) => {
+    const b = await body(c, z.object({
+      clientId: z.string().max(500).optional(),
+      clientSecret: z.string().max(2000).optional(),
+    }).default({}));
+    const [row] = await getDb().select().from(schema.mcpConnections).where(eq(schema.mcpConnections.id, idParam(c)));
+    if (!row) throw new HttpError(404, "Not found");
+    const redirectUri = `${oauthBase(c)}/api/mcp/oauth/callback`;
+    try {
+      return c.json({ authorizeUrl: await startOAuth(row, redirectUri, b), redirectUri });
+    } catch (e) {
+      throw new HttpError(422, (e as Error).message);
+    }
+  });
+  // Public (see auth.ts): the browser arrives here from the authorization
+  // server; the single-use state is what ties it to a connection.
+  app.get("/api/mcp/oauth/callback", async (c) => {
+    const state = c.req.query("state") ?? "";
+    const back = (q: Record<string, string>) => c.redirect(`/mcp?${new URLSearchParams(q)}`, 302);
+    const err = c.req.query("error");
+    if (!state) return back({ oauth: "error", message: "Missing state." });
+    if (err) {
+      const row = await connectionForState(state);
+      if (row) await getDb().update(schema.mcpConnections)
+        .set({ oauth: { ...(row.oauth as object), pending: undefined } }).where(eq(schema.mcpConnections.id, row.id));
+      return back({ oauth: "error", message: `${err}${c.req.query("error_description") ? `: ${c.req.query("error_description")}` : ""}`.slice(0, 300) });
+    }
+    const code = c.req.query("code");
+    if (!code) return back({ oauth: "error", message: "Missing authorization code." });
+    try {
+      const row = await completeOAuth(state, code);
+      const refreshed = await refreshMcpTools(row.id).catch((e) => ({ error: (e as Error).message }));
+      return back({ oauth: "ok", name: row.name, ...("error" in refreshed ? { message: refreshed.error.slice(0, 300) } : {}) });
+    } catch (e) {
+      return back({ oauth: "error", message: (e as Error).message.slice(0, 300) });
+    }
+  });
+  app.post("/api/mcp/:id/oauth/disconnect", async (c) => {
+    const id = idParam(c);
+    await deleteOAuthSecrets(id);
+    const [row] = await getDb().update(schema.mcpConnections).set({ oauth: { enabled: false } }).where(eq(schema.mcpConnections.id, id)).returning();
+    if (!row) throw new HttpError(404, "Not found");
+    clearMCPToolCache();
+    return json(c, publicRow(row));
   });
   app.post("/api/mcp/:id/refresh", async (c) => {
     try {
@@ -982,9 +1047,10 @@ export function createApp() {
     const [row] = await getDb().update(schema.mcpConnections).set(b).where(eq(schema.mcpConnections.id, idParam(c))).returning();
     if (!row) throw new HttpError(404, "Not found");
     clearMCPToolCache();
-    return json(c, row);
+    return json(c, publicRow(row));
   });
   app.delete("/api/mcp/:id", async (c) => {
+    await deleteOAuthSecrets(idParam(c));
     await getDb().delete(schema.mcpConnections).where(eq(schema.mcpConnections.id, idParam(c)));
     clearMCPToolCache();
     return c.json({ ok: true });
