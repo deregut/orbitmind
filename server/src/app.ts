@@ -346,6 +346,27 @@ const AgentCreate = z.object({
   generation: generationSchema.optional(),
 });
 
+/** A project name made safe as a file name: no path separators, reserved
+ *  or control characters, at most 100 characters. Empty when nothing is left. */
+export function zipBaseName(name: string): string {
+  return name
+    .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .trim()
+    .slice(0, 100)
+    .trim();
+}
+
+/** attachment; filename="ascii fallback"; filename*=UTF-8''… (RFC 6266), so
+ *  a Chinese or accented project name survives the download. */
+export function zipContentDisposition(base: string): string {
+  const ascii = base.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const fallback = /[A-Za-z0-9]/.test(ascii) ? ascii : "project";
+  return `attachment; filename="${fallback}.zip"; filename*=UTF-8''${encodeURIComponent(`${base}.zip`).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)}`;
+}
+
 function json(c: Context, v: unknown) { return c.json(v as object); }
 
 /**
@@ -878,11 +899,16 @@ export function createApp() {
     }
     const { zipSync } = await import("fflate");
     const zipped = zipSync(entries, { level: 6 });
-    const stamp = new Date().toISOString().slice(0, 10);
+    // Named after the project the files belong to; outside a project, the old name.
+    const pid = c.req.query("projectId");
+    const [project] = pid
+      ? await getDb().select({ name: schema.projects.name }).from(schema.projects).where(eq(schema.projects.id, pid))
+      : [];
+    const base = project ? zipBaseName(project.name) : "";
     return new Response(zipped as Uint8Array<ArrayBuffer>, {
       headers: {
         "content-type": "application/zip",
-        "content-disposition": `attachment; filename="orbitmind-files-${stamp}.zip"`,
+        "content-disposition": zipContentDisposition(base || `orbitmind-files-${new Date().toISOString().slice(0, 10)}`),
         "cache-control": "no-store",
       },
     });
