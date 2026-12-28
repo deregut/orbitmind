@@ -6,13 +6,13 @@ import { assertSafeUrl as assertPublicUrl, getPinnedFetch as getPublicFetch } fr
  * default. Set MCP_BLOCK_PRIVATE=true to apply the SSRF guard anyway.
  */
 const blockPrivate = () => process.env.MCP_BLOCK_PRIVATE === "true";
-async function assertSafeUrl(raw: string): Promise<URL> {
+export async function assertSafeUrl(raw: string): Promise<URL> {
   if (blockPrivate()) return assertPublicUrl(raw);
   const u = new URL(raw);
   if (!/^https?:$/.test(u.protocol)) throw new Error("Only http(s) MCP servers are supported");
   return u;
 }
-async function getPinnedFetch(): ReturnType<typeof getPublicFetch> {
+export async function getPinnedFetch(): ReturnType<typeof getPublicFetch> {
   return blockPrivate() ? getPublicFetch() : (fetch as unknown as Awaited<ReturnType<typeof getPublicFetch>>);
 }
 import { sseData } from "../llm/adapters";
@@ -50,7 +50,7 @@ export interface MCPClient {
 }
 
 /** HTTP-level MCP failure, carrying the status for 404 handling. */
-class McpHttpError extends Error {
+export class McpHttpError extends Error {
   constructor(message: string, public status: number) { super(message); this.name = "McpHttpError"; }
 }
 
@@ -223,7 +223,7 @@ function sseClient(conn: MCPConnection, opts: MCPClientOptions): MCPClient {
         redirect: "error",
       });
       if (!res.ok || !res.body) {
-        throw new Error(`MCP SSE ${res.status} (at ${safe.href}).${res.status === 404 ? ` ${MCP_404_HINT} For sse transport the event stream is opened at <url>/sse unless the URL already ends in /sse.` : ""}`);
+        throw new McpHttpError(`MCP SSE ${res.status} (at ${safe.href}).${res.status === 404 ? ` ${MCP_404_HINT} For sse transport the event stream is opened at <url>/sse unless the URL already ends in /sse.` : ""}`, res.status);
       }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
