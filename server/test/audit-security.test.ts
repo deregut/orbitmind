@@ -4,6 +4,7 @@ import { a2aEndpointDecision } from "../src/a2a";
 import { loginThrottleKey } from "../src/auth";
 import { memoryVisibleTo } from "../src/memory";
 import { intersectAllowedTools, toolAllowedBy, formatSkillsList } from "../src/agent";
+import { SKILLS_RULE } from "../src/skills";
 import { effectiveKbConfig } from "../src/kb";
 import { providerTargetUrl } from "../src/llm/config";
 import { estimateInputTokens } from "../src/providers/http";
@@ -159,12 +160,14 @@ describe("skill discovery list", () => {
     expect(out).toContain("- pdf: Work with PDFs");
     expect(out).toContain("- bare");
     expect(out).toContain("skill_load");
+    // The rule sits directly above the list it governs.
+    expect(out.indexOf(SKILLS_RULE)).toBeLessThan(out.indexOf("- pdf"));
   });
 
   it("caps count and characters", () => {
     const many = Array.from({ length: 80 }, (_, i) => ({ name: `skill-${i}`, description: "x".repeat(300) }));
     const out = formatSkillsList(many);
-    expect(out.length).toBeLessThan(4600);
+    expect(out.length - SKILLS_RULE.length).toBeLessThan(4600);
     expect(out).toContain("more)");
     expect(formatSkillsList([])).toBe("");
   });
