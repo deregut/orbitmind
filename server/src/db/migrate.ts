@@ -417,6 +417,14 @@ const MIGRATIONS: Array<{ id: string; statements: string[] }> = [
       `CREATE INDEX IF NOT EXISTS kb_chunks_bigrams_idx ON kb_chunks USING gin (bigrams)`,
     ],
   },
+  {
+    // Per-project MCP selection, stored as the servers switched off so a
+    // newly added server is on everywhere until a project unticks it.
+    id: "0020_project_mcp_selection",
+    statements: [
+      `ALTER TABLE projects ADD COLUMN IF NOT EXISTS mcp_disabled jsonb NOT NULL DEFAULT '[]'::jsonb`,
+    ],
+  },
 ];
 
 export const MIGRATION_IDS = MIGRATIONS.map((m) => m.id);

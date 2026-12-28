@@ -21,6 +21,13 @@ import { skillsPreamble } from "./skills";
 
 export { formatSkillsList } from "./skills";
 
+/** Drop the tools of MCP servers a project switched off. */
+export function filterProjectMcp<T extends { connectionId: string }>(tools: T[], disabled: unknown): T[] {
+  if (!Array.isArray(disabled) || disabled.length === 0) return tools;
+  const off = new Set(disabled.filter((x): x is string => typeof x === "string"));
+  return tools.filter((t) => !off.has(t.connectionId));
+}
+
 /**
  * Agent execution loop: drives an LLM through a conversation, lets it call
  * tools (built-in, MCP, subagents) under the permission policy, records
@@ -730,7 +737,10 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     inputSchema: t.parameters as Record<string, unknown>,
   }));
   if (depth >= MAX_SUBAGENT_DEPTH) builtins = builtins.filter((t) => t.name !== "subagent");
-  let mcpTools: ExposedMCPTool[] = await loadExposedMCPTools(new Set(builtins.map((t) => t.name)));
+  let mcpTools: ExposedMCPTool[] = filterProjectMcp(
+    await loadExposedMCPTools(new Set(builtins.map((t) => t.name))),
+    (project as { mcpDisabled?: unknown } | undefined)?.mcpDisabled,
+  );
   if (restriction !== null) {
     builtins = builtins.filter((t) => toolAllowedBy(t.name, restriction));
     mcpTools = mcpTools.filter((t) => toolAllowedBy(t.name, restriction));
