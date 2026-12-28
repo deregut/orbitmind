@@ -12,6 +12,19 @@ import { skillsTable } from "./db/schema";
 
 export const SKILLS_CACHE_MS = 30_000;
 
+/**
+ * Placed right above the catalogue, so the model reads the rule together
+ * with the list. Listing names alone left loading to the model's judgment,
+ * and weaker models skipped skills that plainly applied.
+ */
+export const SKILLS_RULE = `Skills are mandatory, not optional. Before you respond to a request or take any action, including asking a clarifying question:
+1. Check the skills listed below.
+2. If a skill's name or description could apply to the task, even partly, call skill_load for it first. When unsure, load it: an irrelevant skill costs little, a missed one costs a lot.
+3. Load every skill that matches a part of the task, not only the first.
+4. Follow a loaded skill's instructions exactly; work through its checklist or process in order without skipping steps.
+5. Check the list again whenever the task changes direction (planning to coding, coding to debugging).
+Never talk yourself out of a skill ("this is simple", "I already know how", "I'll just do it quickly first"). If no skill applies, proceed normally.`;
+
 /** Format the skill catalogue for the system prompt, capped so a large
  *  skill library cannot crowd out the conversation. */
 export function formatSkillsList(
@@ -31,7 +44,7 @@ export function formatSkillsList(
   }
   if (!lines.length) return "";
   const more = total > lines.length ? `\n(and ${total - lines.length} more)` : "";
-  return `\n\nAvailable skills (load one with the skill_load tool when it fits the task):\n${lines.join("\n")}${more}`;
+  return `\n\n${SKILLS_RULE}\n\nAvailable skills:\n${lines.join("\n")}${more}`;
 }
 
 let cache: { at: number; value: string } | null = null;
