@@ -165,6 +165,14 @@ const en: LocaleBundle = {
   "skills.create": "Create skill",
   "skills.description": "Description",
   "skills.files": "Files",
+  "skills.modePaste": "Paste SKILL.md",
+  "skills.modeUrl": "From URL",
+  "skills.pastePlaceholder": "---\nname: my-skill\ndescription: What it does and when to use it\n---\n\n# My skill\n…",
+  "skills.pasteHint": "Name and description are read from the frontmatter (or the first # heading and paragraph).",
+  "skills.urlHint": "A raw Markdown URL, or a GitHub file / folder link (a folder imports its SKILL.md).",
+  "skills.added": "Added skill {name}.",
+  "skills.updated": "Updated skill {name}.",
+  "skills.confirmDelete": "Delete skill {name}?",
 
   // MCP
   "mcp.title": "MCP servers",
